@@ -1,0 +1,29 @@
+# Local credentials and browser state
+.auth/
+.codex/
+浏览器登录资料/
+**/浏览器登录资料/
+
+# Runtime and local caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+ms-playwright/
+tmp-localappdata/
+logs/
+
+# Build and distribution outputs
+build/
+dist/
+*.exe
+*.msi
+*.zip
+
+# Local IDE/editor files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
