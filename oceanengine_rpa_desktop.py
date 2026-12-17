@@ -26,6 +26,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 from login_recovery import LoginRecovery
 from browser_review import wait_for_user_close
+from boost_result import PendingSubmission, capture_task, confirm_submission
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
@@ -106,6 +107,8 @@ class OceanEngineRPA:
                 try:
                     self.process_account(account_id, budget, duration, allow_submit, enable_boost_strength)
                     summary["success"] += 1
+                except PendingSubmission as exc:
+                    self.record_pending(summary, account_id, exc)
                 except SkipAccount as exc:
                     self.status(account_id, "已跳过", "跳过账户", note=str(exc))
                     self.log(f"{account_id}：已跳过，原因：{exc}")
@@ -304,6 +307,11 @@ class OceanEngineRPA:
         with flow.handle_guides():
             return self.run_boost_form(flow, account_id, budget, duration, allow_submit, enable_boost_strength)
 
+    def record_pending(self, summary, account_id, exc):
+        summary["pending"] = summary.get("pending", 0) + 1
+        self.status(account_id, "待核实", "请查看调控记录", note=str(exc))
+        self.log(f"{account_id}：{exc}。已排除在一键重试之外。")
+
     def run_boost_form(self, flow, account_id, budget, duration, allow_submit, enable_boost_strength):
         with self.timed_step(account_id, "悬停素材起量并新建任务"):
             self.open_material_scale_menu()
@@ -322,13 +330,14 @@ class OceanEngineRPA:
             flow.fill(budget, duration, enable_boost_strength)
         guard = flow.controls.budget_guard
         self.budget_guards.append(guard)
+        key = capture_task(flow, account_id, selected) if allow_submit is True else None
         if not flow.finish(account_id, selected, budget, duration, enable_boost_strength, allow_submit):
             self.status(account_id, "测试完成", "已填表，未提交",
                         note=f"已添加 {len(selected)} 条视频，{guard.label} {guard.amount} 元")
             return True
-        self.wait_for_submit_result(guard)
-        self.status(account_id, "已完成", "账户处理完成", note="任务已提交")
-        self.log(f"{account_id}：任务创建成功。")
+        result = confirm_submission(self, flow, key, selected, duration, enable_boost_strength)
+        self.status(account_id, "已完成", "账户处理完成", note=result)
+        self.log(f"{account_id}：{result}。")
         return True
 
     def process_roi_account(self, account_id, roi_value, allow_submit):
@@ -1399,19 +1408,30 @@ class OceanEngineRPA:
             time.sleep(0.4)
         raise RuntimeError("点击确定后 15 秒内没有确认到 ROI 修改结果")
 
-    def wait_for_submit_result(self, guard=None):
-        deadline = time.time() + 30
+    def wait_for_submit_result(self, guard=None, *, reconcile=False):
+        deadline = time.time() + (8 if reconcile else 30)
         while time.time() < deadline:
             self.check_stop()
             visible_message = self.get_visible_submit_message()
-            if guard is not None and "创建成功" not in (visible_message or "") and guard.poll():
-                raise RuntimeError(f"平台提示预算上限，已回填 {guard.amount} 元，未再次提交，请核对")
+            if guard is not None and "创建成功" not in (visible_message or ""):
+                changed = guard.poll()
+                if changed:
+                    if reconcile:
+                        return "lowered"
+                    raise RuntimeError(f"平台提示预算上限，已回填 {guard.amount} 元，未再次提交，请核对")
+                if reconcile and changed is None:
+                    return "lookup"
             if visible_message and ("创建失败" in visible_message or ("失败" in visible_message and "创建" in visible_message)):
+                if reconcile:
+                    self.log(f"平台提示：{visible_message[:100]}，正在核实结果")
+                    return "lookup"
                 raise RuntimeError(f"页面提示创建失败：{visible_message}")
             if visible_message and ("任务创建成功" in visible_message or "创建成功" in visible_message):
-                return
+                return "success"
             time.sleep(0.25)
-        raise RuntimeError("提交结果待核实，请先查看后台任务，避免重复提交")
+        if reconcile:
+            return "lookup"
+        raise PendingSubmission("提交结果待核实，请先查看后台任务，避免重复提交")
 
     def get_visible_submit_message(self):
         script = """
@@ -1510,7 +1530,7 @@ class OceanEngineRPA:
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title(f"巨量引擎素材起量 RPA {APP_VERSION}")
+        self.root.title(f"巨量引擎素材起量 RPA {APP_VERSION} · 提交核验")
         self.root.geometry("1280x760")
         self.ui_queue = queue.Queue()
         self.stop_event = threading.Event()
@@ -1669,7 +1689,7 @@ class App:
                 "确认提交",
                 f"将实际提交 {len(account_ids)} 个账户的起量任务，每个账户按今日消耗降序选最多 100 条视频。\n"
                 f"按账户表单填写起量预算或起量日预算 {self.budget.get()} 元（日预算按天计算），时长 {self.duration.get()} 小时，"
-                f"提高起量力度或放量探索：{'开启' if self.enable_boost_strength.get() else '关闭'}。确定提交吗？",
+                f"提高起量力度或放量探索：{'开启' if self.enable_boost_strength.get() else '关闭'}。\n如平台明确拒绝超限预算且后台核实无同名任务，将按上限补交一次。确定提交吗？",
             ):
                 return
         if task_type == "delete":
@@ -1825,7 +1845,7 @@ class App:
         self.render_queue()
         self.append_log(
             f"汇总：成功 {payload.get('success', 0)} 个，"
-            f"跳过 {payload.get('skip', 0)} 个，失败 {payload.get('fail', 0)} 个。"
+            f"跳过 {payload.get('skip', 0)} 个，失败 {payload.get('fail', 0)} 个，待核实 {payload.get('pending', 0)} 个。"
         )
 
     def get_account_seq(self, account_id):
@@ -1836,14 +1856,14 @@ class App:
 
     def update_progress_text(self, current_seq=None, total=None):
         total_count = total or len(self.account_ids)
-        done_count = sum(1 for status in self.status_by_account.values() if status in {"测试完成", "已完成", "已跳过", "失败", "已停止"})
+        done_count = sum(1 for status in self.status_by_account.values() if status in {"测试完成", "已完成", "已跳过", "失败", "已停止", "待核实"})
         success_count = sum(1 for status in self.status_by_account.values() if status in {"测试完成", "已完成"})
         skip_count = sum(1 for status in self.status_by_account.values() if status == "已跳过")
         fail_count = sum(1 for status in self.status_by_account.values() if status == "失败")
         current = current_seq or min(done_count + 1, total_count) if total_count else 0
         self.progress_text.set(
             f"账户 {current}/{total_count}，已完成 {done_count}/{total_count}，"
-            f"成功 {success_count}，跳过 {skip_count}，失败 {fail_count}"
+            f"成功 {success_count}，跳过 {skip_count}，失败 {fail_count}，待核实 {list(self.status_by_account.values()).count('待核实')}"
         )
 
     def render_queue(self, current_account=None):
@@ -1859,6 +1879,9 @@ class App:
             elif status == "已跳过":
                 marker = "-"
                 tag = "skip"
+            elif status == "待核实":
+                marker = "?"
+                tag = "fail"
             elif status == "失败":
                 marker = "!"
                 tag = "fail"

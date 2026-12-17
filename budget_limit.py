@@ -32,6 +32,7 @@ class BudgetGuard:
         self.label = label
         self.amount = requested
         self.log = log
+        self.applied_cap = None
 
     def message(self):
         # 固定原输入节点，切换账户或重新打开抽屉后不再操作新表单。
@@ -62,18 +63,20 @@ class BudgetGuard:
         current = self.input.input_value().strip().replace(",", "")
         if not re.fullmatch(r"\d+(?:\.\d+)?", current):
             raise RuntimeError("预算输入值无法核对，未自动修改")
+        if cap == self.applied_cap == Decimal(current) == Decimal(self.amount):
+            return False
         if cap >= min(Decimal(current), Decimal(self.amount)):
             raise RuntimeError("当前金额未超过提示上限，但页面仍报错，请检查预算")
         value = format(cap, "f")
         self.input.fill(value, timeout=3000)
         self.input.evaluate("el => el.blur()")
-        self.log(f"{self.label}超过页面上限，已从 {current} 元下调至 {value} 元。")
-        self.amount = value
-        deadline = time.monotonic() + 2
-        while self.message():
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f"已回填 {value} 元，预算上限提示仍未消失，请人工核对")
-            time.sleep(0.1)
+        time.sleep(0.3)
         if Decimal(self.input.input_value().replace(",", "")) != cap:
             raise RuntimeError("预算上限回填后金额不一致")
+        remaining = parse_limit(self.message() or "")
+        if remaining is not None and remaining != cap:
+            raise RuntimeError("回填后上限发生变化，请人工核对")
+        self.applied_cap = cap
+        self.amount = value
+        self.log(f"{self.label}超过页面上限，已从 {current} 元下调至 {value} 元并回读。")
         return True

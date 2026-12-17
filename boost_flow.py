@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal
 from urllib.parse import parse_qs, urlsplit
 
-from playwright.sync_api import expect
+from playwright.sync_api import Error as PlaywrightError, expect
 
 from boost_form import BoostForm
 
@@ -14,6 +14,10 @@ LIMIT = 100
 DEFAULT_BUDGET = "999999"
 DEFAULT_HOURS = "24"
 TITLE = "新建素材起量调控任务"
+
+
+class PendingSubmission(RuntimeError):
+    """点击后没有可靠结论，禁止进入批量重试。"""
 
 
 def validate_values(budget, hours):
@@ -263,5 +267,8 @@ class BoostFlow:
         if allow_submit is not True:
             self.log("已核对任务底部确定按钮，测试模式未提交。")
             return False
-        button.click(timeout=5000)
+        try:
+            button.click(timeout=5000)
+        except PlaywrightError as exc:
+            raise PendingSubmission("未确认确定按钮的点击结果，请核对调控记录") from exc
         return True
