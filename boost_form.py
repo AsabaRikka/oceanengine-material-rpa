@@ -3,6 +3,7 @@ import re
 from decimal import Decimal
 
 from playwright.sync_api import expect
+from budget_limit import BudgetGuard
 
 
 def split_duration(hours):
@@ -45,7 +46,7 @@ class BoostForm:
             fields.append(("调控时长", self.field("调控时长"), hours))
         return fields
 
-    def fill(self, check_stop, budget, hours, boost):
+    def fill(self, check_stop, budget, hours, boost, log=None):
         for _, field, value in self.fields(budget, hours):
             check_stop()
             field.fill(value)
@@ -53,7 +54,9 @@ class BoostForm:
         check_stop()
         if ("ovui-switch--checked" in self.switch.get_attribute("class").split()) != boost:
             self.switch.click()
-        self.verify(budget, hours, boost)
+        self.budget_guard = BudgetGuard(self.field(self.label), self.label, budget, log or print)
+        self.budget_guard.poll(wait_ms=900)
+        self.verify(self.budget_guard.amount, hours, boost)
 
     def verify(self, budget, hours, boost):
         for label, field, value in self.fields(budget, hours):

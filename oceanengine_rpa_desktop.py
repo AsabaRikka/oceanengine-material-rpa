@@ -50,6 +50,7 @@ class OceanEngineRPA:
         self.keep_browser_open = False
         self.abort_requested = False
         self.active_seq = None
+        self.budget_guards = []
         self.total_accounts = 0
 
     def emit(self, kind, payload):
@@ -319,10 +320,13 @@ class OceanEngineRPA:
             selected = flow.add_top_videos()
         with self.timed_step(account_id, "填写并核对起量参数"):
             flow.fill(budget, duration, enable_boost_strength)
+        guard = flow.controls.budget_guard
+        self.budget_guards.append(guard)
         if not flow.finish(account_id, selected, budget, duration, enable_boost_strength, allow_submit):
-            self.status(account_id, "测试完成", "已填表，未提交", note=f"已添加 {len(selected)} 条视频")
+            self.status(account_id, "测试完成", "已填表，未提交",
+                        note=f"已添加 {len(selected)} 条视频，{guard.label} {guard.amount} 元")
             return True
-        self.wait_for_submit_result()
+        self.wait_for_submit_result(guard)
         self.status(account_id, "已完成", "账户处理完成", note="任务已提交")
         self.log(f"{account_id}：任务创建成功。")
         return True
@@ -1395,11 +1399,13 @@ class OceanEngineRPA:
             time.sleep(0.4)
         raise RuntimeError("点击确定后 15 秒内没有确认到 ROI 修改结果")
 
-    def wait_for_submit_result(self):
+    def wait_for_submit_result(self, guard=None):
         deadline = time.time() + 30
         while time.time() < deadline:
             self.check_stop()
             visible_message = self.get_visible_submit_message()
+            if guard is not None and "创建成功" not in (visible_message or "") and guard.poll():
+                raise RuntimeError(f"平台提示预算上限，已回填 {guard.amount} 元，未再次提交，请核对")
             if visible_message and ("创建失败" in visible_message or ("失败" in visible_message and "创建" in visible_message)):
                 raise RuntimeError(f"页面提示创建失败：{visible_message}")
             if visible_message and ("任务创建成功" in visible_message or "创建成功" in visible_message):
@@ -1467,7 +1473,7 @@ class OceanEngineRPA:
     def cleanup_browser(self):
         if self.context is not None and (self.keep_browser_open or self.active_seq is not None):
             self.log("测试模式保留浏览器窗口，方便你检查并手动提交。")
-            wait_for_user_close(self.context, self.log)
+            wait_for_user_close(self.context, self.log, self.budget_guards)
             self.keep_browser_open = False
         try:
             if self.context is not None:

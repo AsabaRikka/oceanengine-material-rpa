@@ -242,10 +242,13 @@ class BoostFlow:
         self.controls = BoostForm(self.form, self.page)
         self.log(f"当前表单：{self.controls.label} {budget} 元，调控 {hours} 小时，"
                  f"{self.controls.strength}：{'开启' if boost else '关闭'}")
-        self.controls.fill(self.check_stop, budget, hours, boost)
+        self.controls.fill(self.check_stop, budget, hours, boost, self.log)
 
     def verify_fields(self, budget, hours, boost):
-        self.controls.verify(budget, hours, boost)
+        guard = self.controls.budget_guard
+        if guard.poll() is None:
+            raise RuntimeError("起量表单已切换，请重新核对预算")
+        self.controls.verify(guard.amount, hours, boost)
 
     def finish(self, account, selected, budget, hours, boost, allow_submit):
         self.check_stop()
