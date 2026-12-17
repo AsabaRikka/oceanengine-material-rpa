@@ -24,6 +24,7 @@ for bundled_browsers_dir in (APP_DIR / "ms-playwright", APP_DIR / "_internal" / 
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
+from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
 APP_VERSION = "V2.1.1"
@@ -287,49 +288,32 @@ class OceanEngineRPA:
 
         with self.timed_step(account_id, "等待页面加载/登录"):
             if not self.open_and_wait_for_manage_page(account_id):
-                raise SkipAccount("页面已加载，但该账户没有素材起量按钮")
+                raise SkipAccount("未找到素材起量入口，请核对项目资格或页面变化")
 
-        with self.timed_step(account_id, "打开素材起量菜单"):
+        validate_values(budget, duration)
+        verify_account(self.page.url, account_id)
+        flow = BoostFlow(self.page, self.check_stop, self.log)
+        with self.timed_step(account_id, "悬停素材起量并新建任务"):
             self.open_material_scale_menu()
-
-        with self.timed_step(account_id, "检查新建任务是否可点"):
             item = self.find_new_task_menu_item()
             if item is None:
-                raise RuntimeError("没有找到“新建任务”菜单项")
+                raise RuntimeError("没有找到新建任务")
             if self.is_disabled_menu_item(item):
                 raise SkipAccount("新建任务为灰色")
+            self.check_stop()
+            item.click(timeout=5000)
+            flow.form.wait_for(timeout=15000)
 
-        with self.timed_step(account_id, "点击新建任务"):
-            item = self.find_new_task_menu_item()
-            if item is None or self.is_disabled_menu_item(item):
-                raise RuntimeError("新建任务不存在或不可点击")
-            item.click(force=True)
-            self.wait_for_visible_text("新建素材起量调控任务", timeout_ms=15_000)
-
-        with self.timed_step(account_id, "选择全部素材"):
-            self.select_all_materials(timeout_ms=15_000)
-
-        with self.timed_step(account_id, f"填写起量预算 {budget}"):
-            self.fill_input_after_label("起量预算", budget)
-
-        with self.timed_step(account_id, f"填写调控时长 {duration}"):
-            self.fill_input_after_label("调控时长", duration)
-
-        if enable_boost_strength:
-            with self.timed_step(account_id, "开启提高起量力度"):
-                self.enable_boost_strength_switch()
-
-        if not allow_submit:
-            self.status(account_id, "测试完成", "已填表，未提交", note="未勾选提交开关")
-            self.log(f"{account_id}：测试模式已填好表单，未点击“确定”。")
+        with self.timed_step(account_id, "按今日消耗降序添加最多 100 条视频"):
+            selected = flow.add_top_videos()
+        with self.timed_step(account_id, "填写并核对起量参数"):
+            flow.fill(budget, duration, enable_boost_strength)
+        if not flow.finish(account_id, selected, budget, duration, enable_boost_strength, allow_submit):
+            self.status(account_id, "测试完成", "已填表，未提交", note=f"已添加 {len(selected)} 条视频")
             return True
-
-        with self.timed_step(account_id, "点击确定并等待结果"):
-            self.click_confirm_button()
-            self.wait_for_submit_result()
-
+        self.wait_for_submit_result()
         self.status(account_id, "已完成", "账户处理完成", note="任务已提交")
-        self.log(f"{account_id}：处理完成。")
+        self.log(f"{account_id}：任务创建成功。")
         return True
 
     def process_roi_account(self, account_id, roi_value, allow_submit):
@@ -485,13 +469,13 @@ class OceanEngineRPA:
                 continue
             if manage_loaded:
                 loading_started_at = None
-                if self.find_material_scale_button(quiet=True):
+                if self.has_material_scale_button():
                     return True
                 if self.has_project_table_finished_loading():
                     if page_ready_at is None:
                         page_ready_at = time.time()
                         self.log("页面已加载完成，正在检查是否存在素材起量按钮...")
-                    elif time.time() - page_ready_at >= 3:
+                    elif time.time() - page_ready_at >= 8:
                         self.close_activation_time_modal()
                         return False
             time.sleep(1)
@@ -640,106 +624,13 @@ class OceanEngineRPA:
             return False
 
     def open_material_scale_menu(self):
-        last_error = ""
-        for attempt in range(1, 6):
-            self.check_stop()
-            if self.find_new_task_menu_item() is not None:
-                return
-            if attempt == 1:
-                self.close_dropdowns()
-            target = self.find_material_scale_button(quiet=False)
-            if target is None:
-                raise RuntimeError("没有找到“素材起量”按钮")
-            target.scroll_into_view_if_needed(timeout=5_000)
-            time.sleep(0.2)
-            try:
-                self.click_material_scale_target(target, attempt)
-                self.wait_for_new_task_menu(timeout_ms=5_000)
-                return
-            except Exception as exc:
-                last_error = str(exc)
-                time.sleep(0.6)
-        raise RuntimeError(f"第 5 次点击后仍未出现“新建任务”菜单项；最后错误：{last_error}")
+        self.check_stop()
+        self.page.get_by_role("button", name="素材起量", exact=True).first.hover(timeout=8000)
+        self.wait_for_new_task_menu(timeout_ms=5000)
 
-    def click_material_scale_target(self, element, attempt):
-        if attempt == 1:
-            element.click(timeout=5_000)
-            return
-        if attempt == 2:
-            element.click(force=True, timeout=5_000)
-            return
-        if attempt == 3:
-            self.click_element_center_by_js(element)
-            return
-        element.evaluate(
-            """
-            (el, attempt) => {
-              const visible = item => {
-                if (!item || !item.getBoundingClientRect) return false;
-                const rect = item.getBoundingClientRect();
-                const style = window.getComputedStyle(item);
-                return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-              };
-              const candidates = [
-                el.querySelector('button[data-auto-id="OCDropdownButton"]'),
-                el.querySelector('button'),
-                el.querySelector('[role="button"]'),
-                el,
-              ].filter(visible);
-              const target = candidates[Math.min(attempt - 4, candidates.length - 1)] || el;
-              const rect = target.getBoundingClientRect();
-              const x = rect.right - Math.min(12, Math.max(4, rect.width / 4));
-              const y = rect.top + rect.height / 2;
-              const hit = document.elementFromPoint(x, y) || target;
-              const options = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0 };
-              hit.dispatchEvent(new PointerEvent('pointerdown', options));
-              hit.dispatchEvent(new MouseEvent('mousedown', options));
-              hit.dispatchEvent(new PointerEvent('pointerup', options));
-              hit.dispatchEvent(new MouseEvent('mouseup', options));
-              hit.dispatchEvent(new MouseEvent('click', options));
-              if (typeof hit.click === 'function') hit.click();
-            }
-            """,
-            attempt,
-        )
-
-    def find_material_scale_button(self, quiet):
-        script = """
-        text => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-          };
-          const rowSelectors = "[role='row'], tr, .arco-table-tr, .ovui-tr, [class*='table-row']";
-          const rows = Array.from(document.querySelectorAll(rowSelectors));
-          const scopes = rows.length ? rows : [document];
-          for (const scope of scopes) {
-            const dropdowns = Array.from(scope.querySelectorAll('[data-auto-id="oc-dropdown"], .oc-dropdown-wrapper'));
-            const dropdown = dropdowns.find(item => normalize(item.textContent) === text && visible(item));
-            if (dropdown) {
-              const button = dropdown.querySelector('button[data-auto-id="OCDropdownButton"], button, [role="button"]');
-              if (visible(button)) return button;
-              if (visible(dropdown)) return dropdown;
-            }
-          }
-          const dropdown = Array.from(document.querySelectorAll('[data-auto-id="oc-dropdown"], .oc-dropdown-wrapper'))
-            .find(item => normalize(item.textContent) === text && visible(item));
-          if (dropdown) {
-            const button = dropdown.querySelector('button[data-auto-id="OCDropdownButton"], button, [role="button"]');
-            if (visible(button)) return button;
-            if (visible(dropdown)) return dropdown;
-          }
-          return null;
-        }
-        """
-        handle = self.page.evaluate_handle(script, "素材起量")
-        element = handle.as_element()
-        if element is None and not quiet:
-            self.log("当前页面没有定位到“素材起量”按钮。")
-        return element
+    def has_material_scale_button(self):
+        button = self.page.get_by_role("button", name="素材起量", exact=True).first
+        return button.is_visible()
 
     def wait_for_new_task_menu(self, timeout_ms):
         deadline = time.time() + timeout_ms / 1000
@@ -984,298 +875,6 @@ class OceanEngineRPA:
                 return
             time.sleep(0.4)
         raise RuntimeError("点击确定后 20 秒内没有确认到删除结果")
-
-    def wait_for_visible_text(self, text, timeout_ms):
-        locator = self.page.get_by_text(text, exact=True)
-        locator.first.wait_for(state="visible", timeout=timeout_ms)
-        return locator.first
-
-    def click_visible_text(self, text, timeout_ms):
-        locator = self.page.get_by_text(text, exact=True)
-        locator.first.wait_for(state="visible", timeout=timeout_ms)
-        locator.first.click(force=True)
-
-    def select_all_materials(self, timeout_ms):
-        deadline = time.time() + timeout_ms / 1000
-        last_error = ""
-        while time.time() < deadline:
-            self.check_stop()
-            element = self.find_all_materials_option()
-            if element is not None:
-                try:
-                    element.scroll_into_view_if_needed(timeout=2_000)
-                    time.sleep(0.1)
-                    element.click(timeout=2_000)
-                    if self.wait_for_all_materials_selected(timeout_ms=2_000):
-                        return
-                    last_error = "点击后未确认选中“全部素材”"
-                except Exception as exc:
-                    last_error = str(exc)
-                    try:
-                        self.click_element_center_by_js(element)
-                        if self.wait_for_all_materials_selected(timeout_ms=2_000):
-                            return
-                        last_error = "JS 点击后未确认选中“全部素材”"
-                    except Exception as js_exc:
-                        last_error = str(js_exc)
-            time.sleep(0.2)
-        raise RuntimeError(f"找不到可点击的“全部素材”选项；最后错误：{last_error}")
-
-    def wait_for_all_materials_selected(self, timeout_ms):
-        deadline = time.time() + timeout_ms / 1000
-        while time.time() < deadline:
-            if self.is_all_materials_selected():
-                return True
-            time.sleep(0.15)
-        return False
-
-    def is_all_materials_selected(self):
-        script = """
-        () => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0
-              && rect.height > 0
-              && style.display !== 'none'
-              && style.visibility !== 'hidden'
-              && style.opacity !== '0';
-          };
-          const selected = el => {
-            const cls = String(el.className || '').toLowerCase();
-            const aria = String(el.getAttribute('aria-checked') || el.getAttribute('aria-selected') || '').toLowerCase();
-            const checkedInput = el.querySelector('input[type="radio"], input[type="checkbox"]');
-            const style = window.getComputedStyle(el);
-            return aria === 'true'
-              || (checkedInput && checkedInput.checked)
-              || cls.includes('active')
-              || cls.includes('checked')
-              || cls.includes('selected')
-              || cls.includes('is-focus')
-              || style.borderColor.includes('0, 85, 255')
-              || style.borderColor.includes('22, 100, 255')
-              || style.color.includes('0, 85, 255')
-              || style.color.includes('22, 100, 255');
-          };
-          const scopes = Array.from(document.querySelectorAll(
-            '[role="dialog"], .ovui-modal, .oc-modal, .arco-modal, .ant-modal, [class*="drawer"], [class*="Drawer"]'
-          )).filter(visible);
-          if (!scopes.length) scopes.push(document);
-          for (const scope of scopes) {
-            const nodes = Array.from(scope.querySelectorAll(
-              '.oc-radio-group-item, .ovui-radio-item, [role="radio"], label, button, [role="button"], div, span'
-            )).filter(visible);
-            const all = nodes
-              .filter(node => normalize(node.textContent) === '全部素材')
-              .map(node => node.closest('.oc-radio-group-item, .ovui-radio-item, [role="radio"], label, button, [role="button"]') || node)
-              .filter(visible);
-            const base = nodes
-              .filter(node => normalize(node.textContent) === '基础素材')
-              .map(node => node.closest('.oc-radio-group-item, .ovui-radio-item, [role="radio"], label, button, [role="button"]') || node)
-              .filter(visible);
-            if (base.some(selected)) return false;
-            if (all.some(selected)) return true;
-            if (all.length && !base.length) return true;
-          }
-          return false;
-        }
-        """
-        try:
-            return bool(self.page.evaluate(script))
-        except Exception:
-            return False
-
-    def find_all_materials_option(self):
-        script = """
-        () => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0
-              && rect.height > 0
-              && style.display !== 'none'
-              && style.visibility !== 'hidden'
-              && style.opacity !== '0';
-          };
-          const score = el => {
-            const rect = el.getBoundingClientRect();
-            const area = Math.max(0, rect.width) * Math.max(0, rect.height);
-            const dialog = el.closest('[role="dialog"], .ovui-modal, .oc-modal, .arco-modal, .ant-modal, [class*="drawer"], [class*="Drawer"]');
-            return (dialog ? 1000000 : 0) - area;
-          };
-          const scopes = Array.from(document.querySelectorAll(
-            '[role="dialog"], .ovui-modal, .oc-modal, .arco-modal, .ant-modal, [class*="drawer"], [class*="Drawer"]'
-          )).filter(visible);
-          if (!scopes.length) scopes.push(document);
-
-          const candidates = [];
-          for (const scope of scopes) {
-            const nodes = Array.from(scope.querySelectorAll(
-              '.oc-radio-group-item, .ovui-radio-item, [role="radio"], label, button, [role="button"], div, span'
-            ));
-            for (const node of nodes) {
-              if (!visible(node) || normalize(node.textContent) !== '全部素材') continue;
-              const clickable = node.closest('.oc-radio-group-item, .ovui-radio-item, [role="radio"], label, button, [role="button"]') || node;
-              if (visible(clickable) && normalize(clickable.textContent) === '全部素材') candidates.push(clickable);
-              else candidates.push(node);
-            }
-          }
-
-          candidates.sort((a, b) => score(b) - score(a));
-          return candidates[0] || null;
-        }
-        """
-        return self.page.evaluate_handle(script).as_element()
-
-    def fill_input_after_label(self, label, value):
-        script = """
-        label => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-          };
-          const labelNodes = Array.from(document.querySelectorAll('label, div, span, p'))
-            .filter(el => visible(el) && normalize(el.textContent) === label);
-          for (const node of labelNodes) {
-            const root = node.closest('.ovui-form-item, .oc-form-item, .arco-form-item, .ant-form-item, [class*="form-item"], [class*="FormItem"]') || node.parentElement;
-            const input = root && Array.from(root.querySelectorAll('input')).find(item => visible(item) && !item.disabled && !item.readOnly);
-            if (input) return input;
-          }
-          const allInputs = Array.from(document.querySelectorAll('input')).filter(item => visible(item) && !item.disabled && !item.readOnly);
-          for (const node of labelNodes) {
-            const labelRect = node.getBoundingClientRect();
-            const input = allInputs.find(item => {
-              const rect = item.getBoundingClientRect();
-              return rect.top >= labelRect.top - 10 && rect.top <= labelRect.bottom + 80 && rect.left >= labelRect.left;
-            });
-            if (input) return input;
-          }
-          return null;
-        }
-        """
-        element = self.page.evaluate_handle(script, label).as_element()
-        if element is None:
-            raise RuntimeError(f"找不到输入框：{label}")
-        element.fill(str(value))
-        element.evaluate(
-            """
-            (el, value) => {
-              el.value = String(value);
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              el.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-            """,
-            str(value),
-        )
-
-    def enable_boost_strength_switch(self):
-        switch = self.find_boost_strength_switch()
-        if switch is None:
-            raise RuntimeError("找不到“提高起量力度”开关")
-        if self.is_switch_enabled(switch):
-            self.log("“提高起量力度”已开启，无需重复点击。")
-            return
-        switch.scroll_into_view_if_needed(timeout=3_000)
-        try:
-            switch.click(timeout=2_000, force=True)
-        except Exception:
-            self.click_element_center_by_js(switch)
-        deadline = time.time() + 3
-        while time.time() < deadline:
-            self.check_stop()
-            if self.is_switch_enabled(switch):
-                return
-            time.sleep(0.2)
-        raise RuntimeError("点击后未确认“提高起量力度”已开启")
-
-    def find_boost_strength_switch(self):
-        script = """
-        () => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0
-              && rect.height > 0
-              && style.display !== 'none'
-              && style.visibility !== 'hidden'
-              && style.opacity !== '0';
-          };
-          const switches = root => Array.from(root.querySelectorAll(
-            '.oc-switch, .ovui-switch, [role="switch"], button[aria-checked], input[type="checkbox"]'
-          )).filter(visible);
-          const clickableSwitch = el => {
-            if (!el) return null;
-            const inner = el.querySelector && el.querySelector('.ovui-switch, [role="switch"], button[aria-checked], input[type="checkbox"]');
-            return visible(inner) ? inner : el;
-          };
-          const scopes = Array.from(document.querySelectorAll(
-            '[role="dialog"], .ovui-modal, .oc-modal, .arco-modal, .ant-modal, [class*="drawer"], [class*="Drawer"]'
-          )).filter(visible);
-          if (!scopes.length) scopes.push(document);
-
-          for (const scope of scopes) {
-            const labels = Array.from(scope.querySelectorAll('label, div, span, p'))
-              .filter(el => visible(el) && normalize(el.textContent).includes('提高起量力度'));
-            for (const label of labels) {
-              const root = label.closest('.footer-style, .ovui-form-item, .oc-form-item, .arco-form-item, .ant-form-item, [class*="form-item"], [class*="FormItem"]') || label.parentElement;
-              const inRoot = root && switches(root)[0];
-              if (inRoot) return clickableSwitch(inRoot);
-
-              const labelRect = label.getBoundingClientRect();
-              const nearby = switches(scope)
-                .map(el => ({ el, rect: el.getBoundingClientRect() }))
-                .filter(item =>
-                  item.rect.left <= labelRect.left + 40
-                  && item.rect.right >= labelRect.left - 120
-                  && item.rect.top >= labelRect.top - 18
-                  && item.rect.bottom <= labelRect.bottom + 24
-              )
-                .sort((a, b) => Math.abs(a.rect.top - labelRect.top) - Math.abs(b.rect.top - labelRect.top))[0];
-              if (nearby) return clickableSwitch(nearby.el);
-            }
-          }
-
-          const recorded = document.querySelector('.footer-style > .oc-switch > .ovui-switch, .footer-style .oc-switch, .footer-style .ovui-switch');
-          return visible(recorded) ? clickableSwitch(recorded) : null;
-        }
-        """
-        return self.page.evaluate_handle(script).as_element()
-
-    def is_switch_enabled(self, element):
-        script = """
-        el => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-          const node = el.closest('.oc-switch, .ovui-switch, [role="switch"], button[aria-checked]') || el;
-          const checked = normalize(node.getAttribute('aria-checked') || el.getAttribute('aria-checked'));
-          if (checked === 'true') return true;
-          const input = node.querySelector('input[type="checkbox"]') || (node.matches('input[type="checkbox"]') ? node : null);
-          if (input) return !!input.checked;
-          const cls = normalize(node.className || el.className || '');
-          if (cls.includes('checked') || cls.includes('open') || cls.includes('on') || cls.includes('active')) return true;
-          const style = window.getComputedStyle(node);
-          if (style.backgroundColor.includes('0, 85, 255') || style.backgroundColor.includes('22, 100, 255')) return true;
-          const knob = node.querySelector('.ovui-switch__handle, [class*="handle"], [class*="Handler"]');
-          if (knob) {
-            const rect = node.getBoundingClientRect();
-            const knobRect = knob.getBoundingClientRect();
-            return (knobRect.left + knobRect.right) / 2 > (rect.left + rect.right) / 2;
-          }
-          return false;
-        }
-        """
-        try:
-            return bool(element.evaluate(script))
-        except Exception:
-            return False
 
     def click_roi_edit_button(self, account_id=""):
         last_error = ""
@@ -1792,14 +1391,8 @@ class OceanEngineRPA:
                 raise RuntimeError(f"页面提示创建失败：{visible_message}")
             if visible_message and ("任务创建成功" in visible_message or "创建成功" in visible_message):
                 return
-            try:
-                title_visible = self.page.get_by_text("新建素材起量调控任务", exact=True).first.is_visible(timeout=1_000)
-            except Exception:
-                title_visible = False
-            if not title_visible:
-                return
-            time.sleep(0.5)
-        raise RuntimeError("提交后 30 秒内没有确认到结果")
+            time.sleep(0.25)
+        raise RuntimeError("提交结果待核实，请先查看后台任务，避免重复提交")
 
     def get_visible_submit_message(self):
         script = """
@@ -1908,12 +1501,12 @@ class App:
         self.failed_accounts = []
         self.skipped_accounts = []
         self.status_by_account = {}
-        self.budget = StringVar(value="99999")
-        self.duration = StringVar(value="24")
+        self.budget = StringVar(value=DEFAULT_BUDGET)
+        self.duration = StringVar(value=DEFAULT_HOURS)
         self.roi_value = StringVar(value="1.25")
         self.use_system_chrome = BooleanVar(value=False)
         self.allow_submit = BooleanVar(value=False)
-        self.enable_boost_strength = BooleanVar(value=False)
+        self.enable_boost_strength = BooleanVar(value=True)
         self.allow_confirm_delete_project = BooleanVar(value=False)
         self.last_task_type = "material"
         self.progress_text = StringVar(value="账户 0/0，已完成 0/0，成功 0，跳过 0，失败 0")
@@ -2047,9 +1640,18 @@ class App:
         if task_type == "roi" and not self.roi_value.get().strip():
             messagebox.showwarning("缺少 ROI 系数", "请先输入 ROI 系数。")
             return
-        if task_type == "material" and self.allow_submit.get():
-            ok = messagebox.askyesno("确认提交", "你已勾选允许点击“确定”提交任务。确定要让工具自动提交吗？")
-            if not ok:
+        if task_type == "material":
+            try:
+                validate_values(self.budget.get().strip(), self.duration.get().strip())
+            except ValueError as exc:
+                messagebox.showwarning("起量参数错误", str(exc))
+                return
+            if self.allow_submit.get() and not messagebox.askyesno(
+                "确认提交",
+                f"将实际提交 {len(account_ids)} 个账户的起量任务，每个账户按今日消耗降序选最多 100 条视频。\n"
+                f"单任务预算 {self.budget.get()} 元，时长 {self.duration.get()} 小时，"
+                f"提高起量力度：{'开启' if self.enable_boost_strength.get() else '关闭'}。确定提交吗？",
+            ):
                 return
         if task_type == "delete":
             if self.allow_confirm_delete_project.get():
@@ -2107,8 +1709,8 @@ class App:
         target = rpa.run
         args = (
             account_ids,
-            self.budget.get().strip() or "99999",
-            self.duration.get().strip() or "24",
+            self.budget.get().strip(),
+            self.duration.get().strip(),
             self.use_system_chrome.get(),
             self.allow_submit.get(),
             self.enable_boost_strength.get(),

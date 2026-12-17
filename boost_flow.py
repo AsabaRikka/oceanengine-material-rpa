@@ -1,0 +1,237 @@
+"""巨量引擎素材起量。内层确定只添加素材，外层确定才提交。"""
+import re
+import time
+from datetime import date
+from decimal import Decimal
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import expect
+
+LIMIT = 100
+DEFAULT_BUDGET = "999999"
+DEFAULT_HOURS = "24"
+TITLE = "新建素材起量调控任务"
+
+
+def validate_values(budget, hours):
+    for name, value in (("起量预算", budget), ("调控时长", hours)):
+        if not re.fullmatch(r"\d+(?:\.\d+)?", value) or Decimal(value) <= 0:
+            raise ValueError(f"{name}须为正数")
+    if not Decimal("0.5") <= Decimal(hours) <= 24:
+        raise ValueError("调控时长须在 0.5 至 24 小时之间")
+
+
+def verify_account(url, account):
+    loc = urlsplit(url)
+    if loc.hostname != "ad.oceanengine.com" or parse_qs(loc.query).get("aadvid") != [str(account)]:
+        raise RuntimeError("当前页面与目标账户不一致")
+
+
+def parse_rows(rows, previous_cost=None):
+    result = {}
+    for name, amount in rows:
+        match = re.search(r"素材ID\s*[:：]\s*(\d+)", name)
+        if not match or match[1] in result:
+            raise RuntimeError("素材 ID 缺失或重复")
+        value = amount.strip().replace(",", "")
+        if not re.fullmatch(r"\d+(?:\.\d+)?", value):
+            raise RuntimeError(f"无法识别素材消耗：{amount}")
+        cost = Decimal(value)
+        if previous_cost is not None and cost > previous_cost:
+            raise RuntimeError("消耗未按降序排列，请检查排序或实时数据变化")
+        result[match[1]] = previous_cost = cost
+    if not result:
+        raise RuntimeError("没有可读取的视频素材")
+    return result
+
+
+def ids_in(panel):
+    labels = panel.get_by_text(re.compile(r"^ID\s*[:：]\s*\d+$")).all_inner_texts()
+    ids = {re.search(r"\d+", label)[0] for label in labels}
+    if len(ids) != len(labels):
+        raise RuntimeError("已添加的素材 ID 重复")
+    return ids
+
+
+def confirm_in(drawer):
+    return drawer.locator(".oc-drawer-footer").get_by_role("button", name="确定", exact=True)
+
+
+class BoostFlow:
+    def __init__(self, page, check_stop, log):
+        self.page, self.check_stop, self.log = page, check_stop, log
+        self.form = self.drawer(TITLE)
+        self.picker = self.drawer("添加素材")
+        self.right = self.picker.locator(".table-cascader-right")
+        self.table = self.picker.locator(".table-container-main")
+        self.cost = self.table.locator("th").filter(has=page.get_by_text("消耗(元)", exact=True))
+        self.rows = self.table.locator("tbody tr:visible")
+
+    def drawer(self, title):
+        return self.page.locator(".ovui-drawer:visible").filter(
+            has=self.page.locator(".ovui-drawer__header").get_by_text(title, exact=True))
+
+    def prepare(self):
+        self.check_stop()
+        expect(self.form.get_by_text("已添加：0/100", exact=True)).to_be_visible()
+        self.form.get_by_role("button", name="添加项目已选素材").click()
+        pick = self.picker
+        today = date.today().isoformat()
+        for label in ("请选择开始日期", "请选择结束日期"):
+            expect(pick.get_by_placeholder(label)).to_have_value(today, timeout=15000)
+        expect(pick.locator(".ovui-tabs__tab--active").get_by_text("视频", exact=True)).to_be_visible()
+        expect(self.right.get_by_text("已选(0/100)", exact=True)).to_be_visible()
+        total = pick.get_by_text(re.compile(r"^共\s*[\d,]+\s*条记录$"))
+        expect(total).to_be_visible(timeout=15000)
+        count = int(re.search(r"[\d,]+", total.inner_text())[0].replace(",", ""))
+        if not count:
+            raise RuntimeError("没有视频素材")
+        size = pick.locator(".ovui-pagination input").first
+        if size.is_visible() and size.input_value() != "100条/页":
+            size.click()
+            self.page.get_by_text("100条/页", exact=True).filter(visible=True).click()
+            expect(size).to_have_value("100条/页")
+        expect(self.rows).to_have_count(min(count, LIMIT), timeout=15000)
+        if self.cost.locator(".ovui-th__sorter-up--active").count():
+            raise RuntimeError("页面已有消耗升序，请重置排序后再试")
+        if not self.cost.locator(".ovui-th__sorter-down--active").count():
+            self.cost.get_by_text("消耗(元)", exact=True).click()
+        expect(self.cost.locator(".ovui-th__sorter-down--active")).to_be_visible(timeout=15000)
+        return count
+
+    def read_page(self, number, count, seen, previous):
+        target = min(LIMIT, count - LIMIT * (number - 1))
+        if count > LIMIT:
+            expect(self.picker.locator(".ovui-page-turner__item--active")).to_have_text(str(number))
+        expect(self.rows).to_have_count(target, timeout=15000)
+        deadline = time.monotonic() + 15
+        last = None
+        while time.monotonic() < deadline:
+            self.check_stop()
+            self.page.wait_for_timeout(350)
+            headers = [h.strip() for h in self.table.locator("thead th").all_inner_texts()]
+            columns = [headers.index("素材"), headers.index("消耗(元)")]
+            raw = self.rows.evaluate_all(
+                "(rows, cols) => rows.map(r => cols.map(c => r.cells[c]?.innerText || ''))", columns)
+            if len(raw) == target and raw == last:
+                values = parse_rows(raw, previous)
+                if not seen.intersection(values):
+                    expect(self.cost.locator(".ovui-th__sorter-down--active")).to_be_visible()
+                    return values
+            last = raw
+        raise RuntimeError("视频列表未刷新或翻页后出现重复素材")
+
+    def selected(self):
+        label = self.right.locator(".oc-selected-panel-title-left")
+        self.page.wait_for_timeout(450)
+        match = re.fullmatch(r"已选\((\d+)/100\)", label.inner_text().strip())
+        if not match:
+            raise RuntimeError("无法识别已选数量或平台选材上限已变化")
+        count = int(match[1])
+        ids = ids_in(self.right)
+        if count != len(ids) or count > LIMIT:
+            raise RuntimeError("右侧已选数量与素材 ID 不一致")
+        return ids
+
+    def select_page(self, values, selected):
+        # 剩余名额小于本页行数且消耗不同时，逐行按排名补齐，避免表头截断顺序不确定。
+        if len(selected) + len(values) <= LIMIT or len(set(values.values())) == 1:
+            self.table.locator("thead th").first.filter(
+                has=self.page.locator('input[type="checkbox"]')).click()
+            return self.selected()
+        for index, material_id in enumerate(values):
+            self.check_stop()
+            row = self.rows.nth(index)
+            expect(row).to_contain_text(material_id)
+            if row.get_by_role("checkbox").is_disabled():
+                continue
+            row.locator("td").first.click()
+            current = self.selected()
+            if current not in (selected, selected | {material_id}):
+                raise RuntimeError("按消耗补选时素材名单异常")
+            selected = current
+            if len(selected) == LIMIT:
+                break
+        return selected
+
+    def add_top_videos(self):
+        total = self.prepare()
+        selected, seen, previous = set(), set(), None
+        for number in range(1, (total + LIMIT - 1) // LIMIT + 1):
+            self.check_stop()
+            if number > 1:
+                self.picker.locator(".ovui-page-turner__next-icon").click()
+            values = self.read_page(number, total, seen, previous)
+            previous = values[next(reversed(values))]
+            seen.update(values)
+            self.check_stop()
+            before = selected
+            selected = self.select_page(values, before)
+            if not before <= selected or not (selected - before) <= values.keys():
+                raise RuntimeError("跨页已选素材丢失或出现非本页素材")
+            self.log(f"今日消耗降序，第 {number} 页新增 {len(selected-before)} 条，已选 {len(selected)}/100")
+            if len(selected) == LIMIT:
+                break
+        if not selected:
+            raise RuntimeError("没有可加入起量任务的视频素材")
+        self.check_stop()
+        if self.selected() != selected:
+            raise RuntimeError("选材名单发生变化")
+        confirm_in(self.picker).click()
+        expect(self.picker).to_have_count(0)
+        self.verify_added(selected)
+        return selected
+
+    def verify_added(self, selected):
+        expect(self.form.get_by_text(f"已添加：{len(selected)}/100", exact=True)).to_be_visible()
+        if not selected or ids_in(self.form.locator(".create-product-add-group-list")) != selected:
+            raise RuntimeError("任务表单与选材清单不一致")
+
+    def field(self, name):
+        return self.form.locator(".oc-row").filter(
+            has=self.page.get_by_text(name, exact=True)).locator("input.ovui-input:visible")
+
+    def fill(self, budget, hours, boost):
+        validate_values(budget, hours)
+        for label, value in (("起量预算", budget), ("调控时长", hours)):
+            self.check_stop()
+            field = self.field(label)
+            field.fill(value)
+            field.blur()
+        switch = self.strength_switch()
+        if ("ovui-switch--checked" in switch.get_attribute("class").split()) != boost:
+            switch.click()
+        self.verify_fields(budget, hours, boost)
+
+    def strength_switch(self):
+        return self.form.locator(".oc-row").filter(
+            has=self.page.get_by_text("提高起量力度", exact=True)).locator(".ovui-switch")
+
+    def verify_fields(self, budget, hours, boost):
+        for label, value in (("起量预算", budget), ("调控时长", hours)):
+            actual = self.field(label).input_value().replace(",", "")
+            if not actual or Decimal(actual) != Decimal(value):
+                raise RuntimeError(f"{label}回读与输入不一致")
+        switch = self.strength_switch()
+        checked = re.compile(r"\bovui-switch--checked\b")
+        if boost:
+            expect(switch).to_have_class(checked)
+        else:
+            expect(switch).not_to_have_class(checked)
+        expect(self.form.locator(".ovui-form-item__error:visible")).to_have_count(0)
+
+    def finish(self, account, selected, budget, hours, boost, allow_submit):
+        self.check_stop()
+        verify_account(self.page.url, account)
+        expect(self.picker).to_have_count(0)
+        self.verify_added(selected)
+        self.verify_fields(budget, hours, boost)
+        button = confirm_in(self.form)
+        expect(button).to_be_visible()
+        expect(button).to_be_enabled()
+        self.check_stop()
+        if allow_submit is not True:
+            self.log("已核对任务底部确定按钮，测试模式未提交。")
+            return False
+        button.click(timeout=5000)
+        return True
