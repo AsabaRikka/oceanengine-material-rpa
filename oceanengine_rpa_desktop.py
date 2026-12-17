@@ -25,6 +25,7 @@ for bundled_browsers_dir in (APP_DIR / "ms-playwright", APP_DIR / "_internal" / 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 from login_recovery import LoginRecovery
+from browser_review import wait_for_user_close
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
@@ -282,6 +283,11 @@ class OceanEngineRPA:
         self.page.set_default_timeout(10_000)
 
     def process_account(self, account_id, budget, duration, allow_submit, enable_boost_strength):
+        self.check_stop()
+        if self.keep_browser_open:
+            self.page = self.context.new_page()
+            self.page.set_default_timeout(10_000)
+        self.keep_browser_open = True
         self.status(account_id, "执行中", "准备开始")
 
         with self.timed_step(account_id, "打开账户链接"):
@@ -1459,9 +1465,10 @@ class OceanEngineRPA:
             raise RuntimeError("用户停止执行")
 
     def cleanup_browser(self):
-        if self.keep_browser_open and not self.stop_event.is_set():
+        if self.context is not None and (self.keep_browser_open or self.active_seq is not None):
             self.log("测试模式保留浏览器窗口，方便你检查并手动提交。")
-            return
+            wait_for_user_close(self.context, self.log)
+            self.keep_browser_open = False
         try:
             if self.context is not None:
                 self.context.close()
@@ -1554,9 +1561,9 @@ class App:
 
         fields = ttk.Frame(config)
         fields.pack(fill=X)
-        ttk.Label(fields, text="起量预算").pack(side=LEFT)
+        ttk.Label(fields, text="起量预算/日预算").pack(side=LEFT)
         ttk.Entry(fields, textvariable=self.budget, width=12).pack(side=LEFT, padx=(8, 18))
-        ttk.Label(fields, text="调控时长").pack(side=LEFT)
+        ttk.Label(fields, text="时长(小时)").pack(side=LEFT)
         ttk.Entry(fields, textvariable=self.duration, width=12).pack(side=LEFT, padx=(8, 18))
         ttk.Label(fields, text="ROI 系数").pack(side=LEFT)
         ttk.Entry(fields, textvariable=self.roi_value, width=12).pack(side=LEFT, padx=(8, 18))
@@ -1569,7 +1576,7 @@ class App:
         ).pack(anchor="w", pady=(8, 0))
         ttk.Checkbutton(
             config,
-            text="素材起量提交前开启“提高起量力度”",
+            text="开启提高起量力度 / 放量探索（按账户表单）",
             variable=self.enable_boost_strength,
         ).pack(anchor="w", pady=(6, 0))
         ttk.Checkbutton(
@@ -1637,8 +1644,7 @@ class App:
             messagebox.showinfo("正在执行", "当前已有任务在执行。")
             return
         if self.current_rpa is not None:
-            self.current_rpa.keep_browser_open = False
-            self.current_rpa.cleanup_browser()
+            # 上轮由创建浏览器的线程在用户关窗后完成清理。
             self.current_rpa = None
         account_ids = self.parse_account_ids(self.ids_text.get("1.0", END), self.append_log)
         if not account_ids:
@@ -1656,8 +1662,8 @@ class App:
             if self.allow_submit.get() and not messagebox.askyesno(
                 "确认提交",
                 f"将实际提交 {len(account_ids)} 个账户的起量任务，每个账户按今日消耗降序选最多 100 条视频。\n"
-                f"单任务预算 {self.budget.get()} 元，时长 {self.duration.get()} 小时，"
-                f"提高起量力度：{'开启' if self.enable_boost_strength.get() else '关闭'}。确定提交吗？",
+                f"按账户表单填写起量预算或起量日预算 {self.budget.get()} 元（日预算按天计算），时长 {self.duration.get()} 小时，"
+                f"提高起量力度或放量探索：{'开启' if self.enable_boost_strength.get() else '关闭'}。确定提交吗？",
             ):
                 return
         if task_type == "delete":

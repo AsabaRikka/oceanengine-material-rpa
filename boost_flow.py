@@ -8,6 +8,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect
 
+from boost_form import BoostForm
+
 LIMIT = 100
 DEFAULT_BUDGET = "999999"
 DEFAULT_HOURS = "24"
@@ -235,38 +237,15 @@ class BoostFlow:
         if not selected or ids_in(self.form.locator(".create-product-add-group-list")) != selected:
             raise RuntimeError("任务表单与选材清单不一致")
 
-    def field(self, name):
-        return self.form.locator(".oc-row").filter(
-            has=self.page.get_by_text(name, exact=True)).locator("input.ovui-input:visible")
-
     def fill(self, budget, hours, boost):
         validate_values(budget, hours)
-        for label, value in (("起量预算", budget), ("调控时长", hours)):
-            self.check_stop()
-            field = self.field(label)
-            field.fill(value)
-            field.blur()
-        switch = self.strength_switch()
-        if ("ovui-switch--checked" in switch.get_attribute("class").split()) != boost:
-            switch.click()
-        self.verify_fields(budget, hours, boost)
-
-    def strength_switch(self):
-        return self.form.locator(".oc-row").filter(
-            has=self.page.get_by_text("提高起量力度", exact=True)).locator(".ovui-switch")
+        self.controls = BoostForm(self.form, self.page)
+        self.log(f"当前表单：{self.controls.label} {budget} 元，调控 {hours} 小时，"
+                 f"{self.controls.strength}：{'开启' if boost else '关闭'}")
+        self.controls.fill(self.check_stop, budget, hours, boost)
 
     def verify_fields(self, budget, hours, boost):
-        for label, value in (("起量预算", budget), ("调控时长", hours)):
-            actual = self.field(label).input_value().replace(",", "")
-            if not actual or Decimal(actual) != Decimal(value):
-                raise RuntimeError(f"{label}回读与输入不一致")
-        switch = self.strength_switch()
-        checked = re.compile(r"\bovui-switch--checked\b")
-        if boost:
-            expect(switch).to_have_class(checked)
-        else:
-            expect(switch).not_to_have_class(checked)
-        expect(self.form.locator(".ovui-form-item__error:visible")).to_have_count(0)
+        self.controls.verify(budget, hours, boost)
 
     def finish(self, account, selected, budget, hours, boost, allow_submit):
         self.check_stop()
