@@ -1,6 +1,7 @@
 """巨量引擎素材起量。内层确定只添加素材，外层确定才提交。"""
 import re
 import time
+from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 from urllib.parse import parse_qs, urlsplit
@@ -66,6 +67,33 @@ class BoostFlow:
         self.table = self.picker.locator(".table-container-main")
         self.cost = self.table.locator("th").filter(has=page.get_by_text("消耗(元)", exact=True))
         self.rows = self.table.locator("tbody tr:visible")
+
+    @contextmanager
+    def handle_guides(self):
+        # 指引可能在页面加载后或选材途中出现。仅处理这个产品介绍层。
+        guide = self.page.locator(
+            '.copilot-layout aside.advisor-launch-guide[aria-label="Advisor 上线指引"]:visible'
+        ).first
+
+        def dismiss():
+            self.check_stop()
+            close = guide.get_by_role("button", name=re.compile(
+                r"^(关闭|关闭指引|跳过|我知道了|知道了|Close)$"))
+            if close.count() == 1 and close.is_visible() and close.is_enabled():
+                close.click(timeout=1500)
+                self.log("已关闭 Advisor 上线指引。")
+            else:
+                # 没有明确关闭按钮时，只在本页隐藏这块介绍，不触发体验或提交按钮。
+                guide.evaluate("el => el.style.setProperty('display', 'none', 'important')")
+                self.log("已临时隐藏本页 Advisor 上线指引。")
+            self.check_stop()
+
+        self.page.add_locator_handler(guide, dismiss)
+        try:
+            yield
+        finally:
+            if not self.page.is_closed():
+                self.page.remove_locator_handler(guide)
 
     def drawer(self, title):
         return self.page.locator(".ovui-drawer:visible").filter(

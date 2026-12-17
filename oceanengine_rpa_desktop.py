@@ -294,6 +294,10 @@ class OceanEngineRPA:
         validate_values(budget, duration)
         verify_account(self.page.url, account_id)
         flow = BoostFlow(self.page, self.check_stop, self.log)
+        with flow.handle_guides():
+            return self.run_boost_form(flow, account_id, budget, duration, allow_submit, enable_boost_strength)
+
+    def run_boost_form(self, flow, account_id, budget, duration, allow_submit, enable_boost_strength):
         with self.timed_step(account_id, "悬停素材起量并新建任务"):
             self.open_material_scale_menu()
             item = self.find_new_task_menu_item()
@@ -1534,13 +1538,13 @@ class App:
         input_frame = ttk.Frame(queue_area)
         input_frame.pack(side=LEFT, fill=BOTH, expand=True)
         ttk.Label(input_frame, text="账户 ID 列表（每行一个，也支持逗号/空格分隔）").pack(anchor="w")
-        self.ids_text = Text(input_frame, height=7, font=("Consolas", 10))
+        self.ids_text = Text(input_frame, height=4, font=("Consolas", 10))
         self.ids_text.pack(fill=X, pady=(6, 10))
 
         queue_frame = ttk.Frame(queue_area)
         queue_frame.pack(side=RIGHT, fill=BOTH, padx=(12, 0))
         ttk.Label(queue_frame, textvariable=self.progress_text).pack(anchor="w")
-        self.queue_list = Text(queue_frame, height=7, width=42, font=("Consolas", 10), wrap="none")
+        self.queue_list = Text(queue_frame, height=4, width=42, font=("Consolas", 10), wrap="none")
         self.queue_list.pack(fill=BOTH, pady=(6, 10))
         self.queue_list.tag_configure("current", background="#2563eb", foreground="#ffffff")
         self.queue_list.tag_configure("success", foreground="#047857")
@@ -1598,7 +1602,7 @@ class App:
         progress = ttk.LabelFrame(outer, text="执行进度", padding=8)
         progress.pack(fill=BOTH, expand=True)
         columns = ("seq", "account", "status", "step", "elapsed", "note")
-        self.tree = ttk.Treeview(progress, columns=columns, show="headings", height=9)
+        self.tree = ttk.Treeview(progress, columns=columns, show="headings", height=4)
         for key, text, width in [
             ("seq", "序号", 70),
             ("account", "账户 ID", 170),
@@ -1613,7 +1617,7 @@ class App:
 
         log_frame = ttk.LabelFrame(outer, text="日志", padding=8)
         log_frame.pack(fill=BOTH, expand=True, pady=(10, 0))
-        self.log_text = Text(log_frame, height=10, font=("Consolas", 10), bg="#111827", fg="#e5e7eb")
+        self.log_text = Text(log_frame, height=4, font=("Consolas", 10), bg="#111827", fg="#e5e7eb")
         self.log_text.pack(fill=BOTH, expand=True)
 
     def start_material(self):
