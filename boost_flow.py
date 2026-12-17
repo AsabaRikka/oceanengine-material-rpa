@@ -129,15 +129,35 @@ class BoostFlow:
 
     def read_page(self, number, count, seen, previous):
         target = min(LIMIT, count - LIMIT * (number - 1))
+        marker = self.picker.locator(
+            '.ovui-page-turner__item--active:visible, .ovui-pagination [aria-current="page"]:visible'
+        )
+
+        def page_matches():
+            return {text.strip() for text in marker.all_inner_texts()} == {str(number)}
+
         if count > LIMIT:
-            expect(self.picker.locator(".ovui-page-turner__item--active")).to_have_text(str(number))
+            deadline = time.monotonic() + 20
+            while True:
+                self.check_stop()
+                if page_matches():
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"等待素材第 {number} 页超时，未确认当前页码，已停止选材")
+                self.page.wait_for_timeout(250)
         expect(self.rows).to_have_count(target, timeout=15000)
         deadline = time.monotonic() + 15
         last = None
         while time.monotonic() < deadline:
             self.check_stop()
             self.page.wait_for_timeout(350)
+            if count > LIMIT and not page_matches():
+                last = None
+                continue
             headers = [h.strip() for h in self.table.locator("thead th").all_inner_texts()]
+            if "素材" not in headers or "消耗(元)" not in headers:
+                last = None
+                continue
             columns = [headers.index("素材"), headers.index("消耗(元)")]
             raw = self.rows.evaluate_all(
                 "(rows, cols) => rows.map(r => cols.map(c => r.cells[c]?.innerText || ''))", columns)

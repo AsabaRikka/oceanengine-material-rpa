@@ -1640,7 +1640,7 @@ class App:
             self.current_rpa.keep_browser_open = False
             self.current_rpa.cleanup_browser()
             self.current_rpa = None
-        account_ids = self.parse_account_ids(self.ids_text.get("1.0", END))
+        account_ids = self.parse_account_ids(self.ids_text.get("1.0", END), self.append_log)
         if not account_ids:
             messagebox.showwarning("缺少账户 ID", "请先输入至少一个账户 ID。")
             return
@@ -1958,9 +1958,13 @@ class App:
         self.log_text.delete("1.0", END)
 
     @staticmethod
-    def parse_account_ids(raw):
+    def parse_account_ids(raw, log=None):
         values = re.split(r"[\s,，;；]+", raw.strip())
-        return [value for value in values if re.fullmatch(r"\d+", value)]
+        valid = [value for value in values if re.fullmatch(r"\d+", value)]
+        unique = list(dict.fromkeys(valid))
+        if log and len(unique) != len(valid):
+            log(f"已忽略 {len(valid) - len(unique)} 条重复账户 ID，本轮仅处理 {len(unique)} 个不同账户。")
+        return unique
 
 
 def main():
