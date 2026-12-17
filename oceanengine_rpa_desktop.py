@@ -26,7 +26,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 from login_recovery import LoginRecovery
 from browser_review import wait_for_user_close
-from boost_result import PendingSubmission, capture_task, confirm_submission
+from boost_result import PendingSubmission, SubmissionReview, capture_task, confirm_submission
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
@@ -329,13 +329,19 @@ class OceanEngineRPA:
         with self.timed_step(account_id, "填写并核对起量参数"):
             flow.fill(budget, duration, enable_boost_strength)
         guard = flow.controls.budget_guard
-        self.budget_guards.append(guard)
-        key = capture_task(flow, account_id, selected) if allow_submit is True else None
-        if not flow.finish(account_id, selected, budget, duration, enable_boost_strength, allow_submit):
-            self.status(account_id, "测试完成", "已填表，未提交",
-                        note=f"已添加 {len(selected)} 条视频，{guard.label} {guard.amount} 元")
-            return True
-        result = confirm_submission(self, flow, key, selected, duration, enable_boost_strength)
+        key = capture_task(flow, account_id, selected)
+        review = SubmissionReview(self, flow, key)
+        try:
+            if not flow.finish(account_id, selected, budget, duration, enable_boost_strength, allow_submit):
+                self.budget_guards.append(review)
+                self.status(account_id, "测试完成", "已填表，未提交",
+                            note=f"已添加 {len(selected)} 条视频，{guard.label} {guard.amount} 元")
+                return True
+            self.log(f"{account_id}：已点击确定，{guard.label} {guard.amount} 元，等待平台结果。")
+            result = confirm_submission(self, flow, key, selected, duration, enable_boost_strength)
+        except PendingSubmission:
+            self.budget_guards.append(review)
+            raise
         self.status(account_id, "已完成", "账户处理完成", note=result)
         self.log(f"{account_id}：{result}。")
         return True
@@ -1530,7 +1536,7 @@ class OceanEngineRPA:
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title(f"巨量引擎素材起量 RPA {APP_VERSION} · 提交核验")
+        self.root.title(f"巨量引擎素材起量 RPA {APP_VERSION} · 提交核验与手动回查")
         self.root.geometry("1280x760")
         self.ui_queue = queue.Queue()
         self.stop_event = threading.Event()
@@ -1556,7 +1562,7 @@ class App:
     def build_ui(self):
         outer = ttk.Frame(self.root, padding=12)
         outer.pack(fill=BOTH, expand=True)
-        ttk.Label(outer, text=f"巨量引擎素材起量 RPA {APP_VERSION}", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
+        ttk.Label(outer, text=f"巨量引擎素材起量 RPA {APP_VERSION} · 提交核验与手动回查", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
         ttk.Label(
             outer,
             text="输入账户 ID 后，工具会逐个打开 aadvid=账户ID，执行素材起量流程，并显示每一步耗时。",
@@ -1837,6 +1843,8 @@ class App:
         self.tree.see(row_id)
         self.render_queue(current_account=account_id)
         self.update_progress_text(current_seq=seq, total=payload.get("total"))
+        if payload.get("step") == "回查确认已创建":
+            self.append_log(f"回查更新：{self.progress_text.get()}")
 
     def apply_summary(self, payload):
         self.failed_accounts = list(dict.fromkeys(payload.get("failed_accounts", self.failed_accounts)))

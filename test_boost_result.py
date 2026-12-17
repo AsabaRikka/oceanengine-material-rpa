@@ -7,8 +7,8 @@ from unittest.mock import Mock, patch
 from playwright.sync_api import sync_playwright
 
 from boost_flow import BoostFlow
-from boost_result import TaskKey, PendingSubmission, match_task, confirm_submission
-from oceanengine_rpa_desktop import OceanEngineRPA
+from boost_result import TaskKey, PendingSubmission, SubmissionReview, match_task, confirm_submission
+from oceanengine_rpa_desktop import App, OceanEngineRPA, Tk
 
 
 def runner():
@@ -58,6 +58,51 @@ class HistoryTests(unittest.TestCase):
             with patch("boost_result.lookup", return_value=(None, complete)), self.assertRaises(PendingSubmission):
                 confirm_submission(rpa, flow, self.key, set(), "24", True)
             flow.finish.assert_not_called()
+
+    def test_late_manual_success_updates_correct_row(self):
+        root = Tk()
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        ui = App(root)
+        ui.account_ids = ["123", "456"]
+        ui.update_status({"account_id": "123", "status": "待核实", "seq": 1})
+        ui.update_status({"account_id": "456", "status": "已完成", "seq": 2})
+        rpa = OceanEngineRPA(ui.ui_queue, ui.stop_event)
+        rpa.active_seq, rpa.total_accounts = 1, 2
+        flow = Mock()
+        flow.page.is_closed.return_value = False
+        guard = flow.controls.budget_guard
+        guard.amount = "999999"
+        guard.poll.side_effect = [False, None]
+        review = SubmissionReview(rpa, flow, self.key)
+        rpa.active_seq = 2
+        guard.amount = "6000.00"
+        with patch("boost_result.lookup", side_effect=[(None, True), ("1234", True)]) as lookup:
+            self.assertFalse(review.poll())
+            lookup.assert_not_called()
+            self.assertFalse(review.poll())
+            review.next_check = 0
+            self.assertIsNone(review.poll())
+            lookup.assert_called_with(flow.page, self.key, ["999999", "6000.00"])
+        ui.drain_queue()
+        self.assertEqual(ui.tree.item(ui.rows["123"], "values")[0:3], ("1", "123", "已完成"))
+        self.assertIn("成功 2", ui.progress_text.get())
+        self.assertIn("待核实 0", ui.progress_text.get())
+        self.assertEqual(ui.get_failed_or_skipped_accounts(), [])
+        flow.finish.assert_not_called()
+
+    def test_closed_drawer_is_not_proof_of_success(self):
+        flow = Mock()
+        flow.page.is_closed.return_value = False
+        flow.controls.budget_guard.poll.return_value = None
+        rpa = runner()
+        review = SubmissionReview(rpa, flow, self.key)
+        with patch("boost_result.lookup", return_value=(None, True)):
+            self.assertFalse(review.poll())
+            review.next_check = 0
+            self.assertIsNone(review.poll())
+        self.assertFalse(any(k == "status" for k, _ in rpa.ui_queue.queue))
+        flow.finish.assert_not_called()
 
 
 class RejectionTests(unittest.TestCase):

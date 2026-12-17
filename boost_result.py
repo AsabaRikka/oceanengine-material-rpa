@@ -91,6 +91,49 @@ def lookup(page, key, amounts):
             tab.close()
 
 
+class SubmissionReview:
+    """等待手动关窗期间，在原表单消失后只读核对，绝不点击提交。"""
+
+    def __init__(self, runner, flow, key):
+        self.runner = runner
+        self.page = flow.page
+        self.key = key
+        self.seq = runner.active_seq
+        self.guard = flow.controls.budget_guard
+        self.original = self.guard.amount
+        self.attempts = 0
+        self.next_check = 0
+
+    def poll(self):
+        if self.page.is_closed() or self.runner.stop_event.is_set():
+            return None
+        if not self.attempts:
+            changed = self.guard.poll()
+            if changed is not None:
+                return changed
+        if time.monotonic() < self.next_check:
+            return False
+        self.attempts += 1
+        try:
+            task_id, _ = lookup(self.page, self.key, [self.original, self.guard.amount])
+        except (PlaywrightError, RuntimeError) as exc:
+            task_id = None
+            reason = str(exc).split("\n", 1)[0][:100]
+            self.runner.log(f"{self.key.account}：回查未确认，{reason}")
+        if task_id:
+            self.runner.emit("status", {
+                "account_id": self.key.account, "seq": self.seq, "total": self.runner.total_accounts,
+                "status": "已完成", "step": "回查确认已创建", "note": f"后台任务 {task_id}",
+            })
+            self.runner.log(f"{self.key.account}：回查确认任务 {task_id} 已创建，请勿重复提交。")
+            return None
+        if self.attempts >= 2:
+            self.runner.log(f"{self.key.account}：未查到匹配记录，保留原状态，未重新提交。")
+            return None
+        self.next_check = time.monotonic() + 4
+        return False
+
+
 def confirm_submission(runner, flow, key, selected, hours, boost):
     """只有本次点击明确收到预算拒绝，且后台完整列表无同名记录，才可补交一次。"""
     guard = flow.controls.budget_guard
@@ -115,8 +158,9 @@ def confirm_submission(runner, flow, key, selected, hours, boost):
                 raise PendingSubmission("表单或项目已切换，未补交")
             if Decimal(guard.amount) >= Decimal(amounts[0]):
                 raise PendingSubmission("预算未下调，未补交")
-            runner.log(f"行业预算超限，已核对后台无同名任务，按 {guard.amount} 元补交一次。")
+            runner.log(f"{key.account}：后台无同名任务，准备按 {guard.amount} 元补交一次。")
             flow.finish(key.account, selected, guard.amount, hours, boost, True)
+            runner.log(f"{key.account}：已再次点击确定，预算 {guard.amount} 元，等待平台结果。")
     except PendingSubmission:
         raise
     except (PlaywrightError, RuntimeError, ArithmeticError, AssertionError) as exc:
