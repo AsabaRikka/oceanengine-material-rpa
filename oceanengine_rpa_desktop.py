@@ -26,7 +26,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 from login_recovery import LoginRecovery
 from browser_review import wait_for_user_close
-from boost_result import PendingSubmission, SubmissionReview, capture_task, confirm_submission
+from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, capture_task, confirm_submission
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
@@ -93,7 +93,7 @@ class OceanEngineRPA:
             self.status(account_id, "执行中", step_name, elapsed, "完成")
             self.log(f"{account_id}：{step_name}完成，耗时 {elapsed}")
 
-    def run(self, account_ids, budget, duration, use_system_chrome, allow_submit, enable_boost_strength):
+    def run(self, account_ids, budget, duration, use_system_chrome, allow_submit, enable_boost_strength, verify_history=False):
         summary = {"success": 0, "skip": 0, "fail": 0, "stopped": 0, "failed_accounts": [], "skipped_accounts": []}
         try:
             self.open_browser(use_system_chrome)
@@ -105,7 +105,7 @@ class OceanEngineRPA:
                     summary["stopped"] += 1
                     break
                 try:
-                    self.process_account(account_id, budget, duration, allow_submit, enable_boost_strength)
+                    self.process_account(account_id, budget, duration, allow_submit, enable_boost_strength, verify_history)
                     summary["success"] += 1
                 except PendingSubmission as exc:
                     self.record_pending(summary, account_id, exc)
@@ -286,7 +286,7 @@ class OceanEngineRPA:
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         self.page.set_default_timeout(10_000)
 
-    def process_account(self, account_id, budget, duration, allow_submit, enable_boost_strength):
+    def process_account(self, account_id, budget, duration, allow_submit, enable_boost_strength, verify_history=False):
         self.check_stop()
         if self.keep_browser_open:
             self.page = self.context.new_page()
@@ -305,14 +305,15 @@ class OceanEngineRPA:
         verify_account(self.page.url, account_id)
         flow = BoostFlow(self.page, self.check_stop, self.log)
         with flow.handle_guides():
-            return self.run_boost_form(flow, account_id, budget, duration, allow_submit, enable_boost_strength)
+            return self.run_boost_form(flow, account_id, budget, duration, allow_submit, enable_boost_strength, verify_history)
 
     def record_pending(self, summary, account_id, exc):
         summary["pending"] = summary.get("pending", 0) + 1
-        self.status(account_id, "待核实", "请查看调控记录", note=str(exc))
+        step = "已点击确定" if isinstance(exc, ClickedOnly) else "请查看调控记录"
+        self.status(account_id, "待核实", step, note=str(exc))
         self.log(f"{account_id}：{exc}。已排除在一键重试之外。")
 
-    def run_boost_form(self, flow, account_id, budget, duration, allow_submit, enable_boost_strength):
+    def run_boost_form(self, flow, account_id, budget, duration, allow_submit, enable_boost_strength, verify_history=False):
         with self.timed_step(account_id, "悬停素材起量并新建任务"):
             self.open_material_scale_menu()
             item = self.find_new_task_menu_item()
@@ -329,8 +330,9 @@ class OceanEngineRPA:
         with self.timed_step(account_id, "填写并核对起量参数"):
             flow.fill(budget, duration, enable_boost_strength)
         guard = flow.controls.budget_guard
-        key = capture_task(flow, account_id, selected)
-        review = SubmissionReview(self, flow, key)
+        # 真实提交仍需保存任务标识，以防明确超限后补交时重复创建。
+        key = capture_task(flow, account_id, selected) if allow_submit or verify_history else None
+        review = SubmissionReview(self, flow, key) if verify_history else guard
         try:
             if not flow.finish(account_id, selected, budget, duration, enable_boost_strength, allow_submit):
                 self.budget_guards.append(review)
@@ -338,7 +340,8 @@ class OceanEngineRPA:
                             note=f"已添加 {len(selected)} 条视频，{guard.label} {guard.amount} 元")
                 return True
             self.log(f"{account_id}：已点击确定，{guard.label} {guard.amount} 元，等待平台结果。")
-            result = confirm_submission(self, flow, key, selected, duration, enable_boost_strength)
+            result = confirm_submission(self, flow, key, selected, duration, enable_boost_strength,
+                                        verify_history=verify_history)
         except PendingSubmission:
             self.budget_guards.append(review)
             raise
@@ -1429,8 +1432,8 @@ class OceanEngineRPA:
                     return "lookup"
             if visible_message and ("创建失败" in visible_message or ("失败" in visible_message and "创建" in visible_message)):
                 if reconcile:
-                    self.log(f"平台提示：{visible_message[:100]}，正在核实结果")
-                    return "lookup"
+                    self.log(f"平台提示：{visible_message[:100]}")
+                    return "rejected"
                 raise RuntimeError(f"页面提示创建失败：{visible_message}")
             if visible_message and ("任务创建成功" in visible_message or "创建成功" in visible_message):
                 return "success"
@@ -1536,7 +1539,7 @@ class OceanEngineRPA:
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title(f"巨量引擎素材起量 RPA {APP_VERSION} · 提交核验与手动回查")
+        self.root.title(f"巨量引擎素材起量 RPA {APP_VERSION} · 可选提交核验")
         self.root.geometry("1280x760")
         self.ui_queue = queue.Queue()
         self.stop_event = threading.Event()
@@ -1552,6 +1555,7 @@ class App:
         self.roi_value = StringVar(value="1.25")
         self.use_system_chrome = BooleanVar(value=False)
         self.allow_submit = BooleanVar(value=False)
+        self.verify_history = BooleanVar(value=False)
         self.enable_boost_strength = BooleanVar(value=True)
         self.allow_confirm_delete_project = BooleanVar(value=False)
         self.last_task_type = "material"
@@ -1562,7 +1566,7 @@ class App:
     def build_ui(self):
         outer = ttk.Frame(self.root, padding=12)
         outer.pack(fill=BOTH, expand=True)
-        ttk.Label(outer, text=f"巨量引擎素材起量 RPA {APP_VERSION} · 提交核验与手动回查", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
+        ttk.Label(outer, text=f"巨量引擎素材起量 RPA {APP_VERSION} · 可选提交核验", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
         ttk.Label(
             outer,
             text="输入账户 ID 后，工具会逐个打开 aadvid=账户ID，执行素材起量流程，并显示每一步耗时。",
@@ -1601,11 +1605,18 @@ class App:
         ttk.Entry(fields, textvariable=self.roi_value, width=12).pack(side=LEFT, padx=(8, 18))
         ttk.Checkbutton(fields, text="优先使用系统 Chrome（不勾选则使用内置 Chromium）", variable=self.use_system_chrome).pack(side=LEFT)
 
+        submit_options = ttk.Frame(config)
+        submit_options.pack(anchor="w", fill=X, pady=(8, 0))
         ttk.Checkbutton(
-            config,
+            submit_options,
             text="允许点击“确定”提交任务（不勾选时只测试到填表完成）",
             variable=self.allow_submit,
-        ).pack(anchor="w", pady=(8, 0))
+        ).pack(side=LEFT)
+        ttk.Checkbutton(
+            submit_options,
+            text="起量提交后核对后台记录（含手动确认）",
+            variable=self.verify_history,
+        ).pack(side=LEFT, padx=(16, 0))
         ttk.Checkbutton(
             config,
             text="开启提高起量力度 / 放量探索（按账户表单）",
@@ -1759,6 +1770,7 @@ class App:
             self.use_system_chrome.get(),
             self.allow_submit.get(),
             self.enable_boost_strength.get(),
+            self.verify_history.get(),
         )
         if task_type == "roi":
             target = rpa.run_roi

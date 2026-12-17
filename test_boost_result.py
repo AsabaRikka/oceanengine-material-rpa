@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from playwright.sync_api import sync_playwright
 
 from boost_flow import BoostFlow
-from boost_result import TaskKey, PendingSubmission, SubmissionReview, match_task, confirm_submission
+from boost_result import ClickedOnly, TaskKey, PendingSubmission, SubmissionReview, match_task, confirm_submission
 from oceanengine_rpa_desktop import App, OceanEngineRPA, Tk
 
 
@@ -31,6 +31,76 @@ class HistoryTests(unittest.TestCase):
         with patch("boost_result.lookup", return_value=("1234", False)):
             self.assertIn("1234", confirm_submission(rpa, flow, self.key, set(), "24", True))
         flow.finish.assert_not_called()
+
+    def test_optional_check_skips_final_lookup(self):
+        flow = Mock()
+        flow.controls.budget_guard.amount = "999999"
+        rpa = runner()
+        rpa.wait_for_submit_result = Mock(side_effect=["lookup", "success", "rejected"])
+        with patch("boost_result.lookup") as lookup:
+            args = (rpa, flow, self.key, {"12"}, "24", True)
+            with self.assertRaises(ClickedOnly):
+                confirm_submission(*args, verify_history=False)
+            self.assertIn("创建成功", confirm_submission(*args, verify_history=False))
+            with self.assertRaisesRegex(PendingSubmission, "平台提示创建失败"):
+                confirm_submission(*args, verify_history=False)
+            lookup.assert_not_called()
+            flow.finish.assert_not_called()
+
+    def test_duplicate_prevention_stays_on(self):
+        flow = Mock()
+        guard = flow.controls.budget_guard
+        guard.amount = "999999"
+        rpa = runner()
+        def lower(*args, **kwargs):
+            guard.amount = "6000"
+            return "lowered"
+        rpa.wait_for_submit_result = lower
+        with patch("boost_result.lookup", return_value=("1234", True)) as lookup:
+            result = confirm_submission(rpa, flow, self.key, {"12"}, "24", True, verify_history=False)
+            lookup.assert_called_once()
+            self.assertIn("1234", result)
+            flow.finish.assert_not_called()
+
+    def test_manual_check_is_optional(self):
+        for enabled in (False, True):
+            rpa, flow = runner(), Mock()
+            rpa.open_material_scale_menu = Mock()
+            rpa.find_new_task_menu_item = Mock()
+            rpa.is_disabled_menu_item = Mock(return_value=False)
+            flow.add_top_videos.return_value = {"12"}
+            flow.finish.return_value = False
+            with patch("oceanengine_rpa_desktop.capture_task", return_value=self.key) as capture:
+                rpa.run_boost_form(flow, "123", "999999", "24", False, True, enabled)
+            self.assertEqual(capture.call_count, int(enabled))
+            self.assertEqual(isinstance(rpa.budget_guards[0], SubmissionReview), enabled)
+
+    def test_checkbox_default_and_dispatch(self):
+        root = Tk()
+        self.addCleanup(root.destroy)
+        ui = App(root)
+        root.update()
+        def children(node):
+            for child in node.winfo_children():
+                yield child
+                yield from children(child)
+        checkbox = next(w for w in children(root) if w.winfo_class() == "TCheckbutton"
+                        and "核对后台记录" in w.cget("text"))
+        self.assertTrue(checkbox.winfo_ismapped())
+        self.assertLessEqual(checkbox.winfo_x() + checkbox.winfo_width(), checkbox.master.winfo_width())
+        self.assertFalse(ui.verify_history.get())
+        ui.ids_text.insert("1.0", "123")
+        for enabled in (False, True):
+            if enabled:
+                checkbox.invoke()
+            self.assertFalse(ui.allow_submit.get())
+            with patch("oceanengine_rpa_desktop.threading.Thread") as thread:
+                ui.start_material()
+            args = thread.call_args.kwargs["args"]
+            if hasattr(ui, "parallel_task_args") and args[0] == "material":
+                args = ui.parallel_task_args("material", args[2])
+            self.assertIs(args[-1], enabled)
+            ui.worker = None
 
     def test_conflicting_records(self):
         for change in ({"创建时间": "2020-01-01 00:00:00"}, {"调控素材": "共1个素材"},

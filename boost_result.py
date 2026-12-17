@@ -134,7 +134,11 @@ class SubmissionReview:
         return False
 
 
-def confirm_submission(runner, flow, key, selected, hours, boost):
+class ClickedOnly(PendingSubmission):
+    """已点击确定，但用户未要求后台核验。"""
+
+
+def confirm_submission(runner, flow, key, selected, hours, boost, *, verify_history=True):
     """只有本次点击明确收到预算拒绝，且后台完整列表无同名记录，才可补交一次。"""
     guard = flow.controls.budget_guard
     amounts = [guard.amount]
@@ -144,6 +148,10 @@ def confirm_submission(runner, flow, key, selected, hours, boost):
             if outcome == "success":
                 return "页面确认创建成功"
             lowered = outcome == "lowered"
+            if not verify_history and (attempt or not lowered):
+                if outcome == "rejected" or lowered:
+                    raise PendingSubmission("平台提示创建失败，未核对后台，请查看页面")
+                raise ClickedOnly("已点击确定，未核对后台记录")
             if lowered:
                 amounts.append(guard.amount)
             runner.log("正在核对同一项目的素材起量任务记录。")
