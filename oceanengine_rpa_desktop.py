@@ -24,6 +24,7 @@ for bundled_browsers_dir in (APP_DIR / "ms-playwright", APP_DIR / "_internal" / 
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
+from login_recovery import LoginRecovery
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
@@ -392,7 +393,7 @@ class OceanEngineRPA:
     def open_and_wait_for_manage_page(self, account_id):
         for attempt in range(1, 3):
             try:
-                return self.wait_for_manage_page_ready(load_timeout_seconds=20)
+                return self.wait_for_manage_page_ready(account_id, load_timeout_seconds=20)
             except TimeoutError:
                 if attempt == 1:
                     self.log(f"{account_id}：界面加载超过 20 秒，刷新后重试一次。")
@@ -404,7 +405,7 @@ class OceanEngineRPA:
     def open_and_wait_for_interactive_manage_page(self, account_id):
         for attempt in range(1, 3):
             try:
-                self.wait_for_manage_page_interactive(load_timeout_seconds=20)
+                self.wait_for_manage_page_interactive(account_id, load_timeout_seconds=20)
                 return
             except TimeoutError:
                 if attempt == 1:
@@ -413,14 +414,15 @@ class OceanEngineRPA:
                     continue
                 raise RuntimeError("界面加载超时")
 
-    def wait_for_manage_page_interactive(self, load_timeout_seconds=20):
+    def wait_for_manage_page_interactive(self, account_id, load_timeout_seconds=20):
         self.log("如果浏览器停在登录页，请在弹出的浏览器里完成登录；工具会自动继续。")
+        recovery = LoginRecovery(self.page, MANAGE_URL_PREFIX + str(account_id), self.log)
         login_deadline = time.time() + 300
         loading_started_at = None
         stable_started_at = None
         while time.time() < login_deadline:
             self.check_stop()
-            if self.close_activation_time_modal():
+            if recovery.poll() or self.close_activation_time_modal():
                 loading_started_at = None
                 stable_started_at = None
                 time.sleep(0.5)
@@ -445,14 +447,15 @@ class OceanEngineRPA:
             time.sleep(1)
         raise RuntimeError("等待页面加载超时：5 分钟内没有进入投放管理页面")
 
-    def wait_for_manage_page_ready(self, load_timeout_seconds=20):
+    def wait_for_manage_page_ready(self, account_id, load_timeout_seconds=20):
         self.log("如果浏览器停在登录页，请在弹出的浏览器里完成登录；工具会自动继续。")
+        recovery = LoginRecovery(self.page, MANAGE_URL_PREFIX + str(account_id), self.log)
         login_deadline = time.time() + 300
         page_ready_at = None
         loading_started_at = None
         while time.time() < login_deadline:
             self.check_stop()
-            if self.close_activation_time_modal():
+            if recovery.poll() or self.close_activation_time_modal():
                 page_ready_at = None
                 loading_started_at = None
                 time.sleep(0.5)
@@ -1572,7 +1575,7 @@ class App:
         ).pack(anchor="w", pady=(6, 0))
         ttk.Label(
             config,
-            text="首次运行如果弹出浏览器未登录，请在弹出的浏览器里登录；登录资料会保存在当前目录的“浏览器登录资料”文件夹。",
+            text="如需登录，请在弹出的浏览器中完成。登录后自动返回目标账户，桌面版使用独立的浏览器资料。",
             foreground="#6b7280",
         ).pack(anchor="w", pady=(6, 0))
 
