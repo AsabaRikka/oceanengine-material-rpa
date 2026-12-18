@@ -27,12 +27,13 @@ from playwright.sync_api import sync_playwright
 from login_recovery import LoginRecovery
 from browser_review import wait_for_user_close
 from boost_dates import RANGES
+from control_tasks import MODES, run_controls
 from error_log import save_log
 from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, capture_task, confirm_submission
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.4.3"
+APP_VERSION = "V2.5.0"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -1586,6 +1587,8 @@ class App:
         self.verify_history = BooleanVar(value=False)
         self.spend_range = StringVar(value=RANGES[0])
         self.auto_close = BooleanVar(value=True)
+        self.task_filter = StringVar(value=MODES[0])
+        self.confirm_tasks = BooleanVar(value=False)
         self.enable_boost_strength = BooleanVar(value=True)
         self.allow_confirm_delete_project = BooleanVar(value=False)
         self.last_task_type = "material"
@@ -1683,6 +1686,15 @@ class App:
         ttk.Button(actions, text="清空日志", command=self.clear_log).pack(side=RIGHT)
         ttk.Button(actions, text="导出报错日志", command=self.export_log).pack(side=RIGHT, padx=4)
 
+        task_actions = ttk.Frame(outer)
+        task_actions.pack(fill=X, pady=(0, 8))
+        self.tasks_button = ttk.Button(task_actions, text="批量删除调控任务", command=self.start_controls)
+        self.tasks_button.pack(side=LEFT)
+        ttk.Combobox(task_actions, textvariable=self.task_filter, values=MODES, state="readonly",
+                     width=12).pack(side=LEFT, padx=8)
+        ttk.Checkbutton(task_actions, text="确认删除调控任务（默认仅预览）",
+                        variable=self.confirm_tasks).pack(side=LEFT)
+
         progress = ttk.LabelFrame(outer, text="执行进度", padding=8)
         progress.pack(fill=BOTH, expand=True)
         columns = ("seq", "account", "status", "step", "elapsed", "note")
@@ -1712,6 +1724,9 @@ class App:
         self.last_task_type = "roi"
         self.start(task_type="roi")
 
+    def start_controls(self):
+        self.start(task_type="controls")
+
     def start_delete_projects(self):
         self.last_task_type = "delete"
         self.start(task_type="delete")
@@ -1727,6 +1742,21 @@ class App:
         if not account_ids:
             messagebox.showwarning("缺少账户 ID", "请先输入至少一个账户 ID。")
             return
+        if task_type == "controls":
+            mode, confirmed = self.task_filter.get(), self.confirm_tasks.get()
+            self.confirm_tasks.set(False)
+            if mode not in MODES:
+                messagebox.showwarning("调控任务", "请选择有效的任务状态")
+                return
+            if confirmed:
+                risk = "包含进行中的任务，删除后将停止调控。\n" if mode != MODES[0] else ""
+                if not messagebox.askyesno(
+                    "确认删除调控任务",
+                    f"将删除 {len(account_ids)} 个账户各自首个项目下全部分页中匹配的素材起量任务。\n"
+                    f"范围：{mode}。\n{risk}删除不可恢复，确定继续吗？", default="no"):
+                    return
+            self.last_task_type = "controls"
+            self.append_log(f"调控任务 · {mode} · 各账户首个项目全部分页 · {'实际删除' if confirmed else '仅预览'}")
         if task_type == "roi" and not self.roi_value.get().strip():
             messagebox.showwarning("缺少 ROI 系数", "请先输入 ROI 系数。")
             return
@@ -1791,6 +1821,7 @@ class App:
         self.start_button.config(state="disabled")
         self.roi_button.config(state="disabled")
         self.delete_project_button.config(state="disabled")
+        self.tasks_button.config(state="disabled")
         self.stop_button.config(state="normal")
         self.retry_failed_button.config(state="disabled")
         self.export_failed_button.config(state="disabled")
@@ -1811,6 +1842,9 @@ class App:
             self.enable_boost_strength.get(),
             self.verify_history.get(),
         )
+        if task_type == "controls":
+            target = run_controls
+            args = (rpa, account_ids, self.use_system_chrome.get(), mode, confirmed)
         if task_type == "roi":
             target = rpa.run_roi
             args = (
@@ -1839,6 +1873,7 @@ class App:
             self.current_rpa.abort()
         self.start_button.config(state="disabled")
         self.delete_project_button.config(state="disabled")
+        self.tasks_button.config(state="disabled")
         self.retry_failed_button.config(state="disabled")
         self.export_failed_button.config(state="disabled")
         self.stop_button.config(state="disabled")
@@ -1860,6 +1895,7 @@ class App:
                 self.start_button.config(state="normal")
                 self.roi_button.config(state="normal")
                 self.delete_project_button.config(state="normal")
+                self.tasks_button.config(state="normal")
                 self.stop_button.config(state="disabled")
                 has_retryable = bool(self.get_failed_or_skipped_accounts())
                 self.retry_failed_button.config(state="normal" if has_retryable else "disabled")
