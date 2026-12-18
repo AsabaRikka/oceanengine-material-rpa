@@ -32,7 +32,7 @@ from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, captu
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.4.2"
+APP_VERSION = "V2.4.3"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -56,6 +56,7 @@ class OceanEngineRPA:
         self.budget_guards = []
         self.spend_range = RANGES[0]
         self.auto_close = True
+        self.close_boost_pages = False
         self.total_accounts = 0
 
     def emit(self, kind, payload):
@@ -98,6 +99,7 @@ class OceanEngineRPA:
             self.log(f"{account_id}：{step_name}完成，耗时 {elapsed}")
 
     def run(self, account_ids, budget, duration, use_system_chrome, allow_submit, enable_boost_strength, verify_history=False):
+        self.close_boost_pages = self.auto_close
         summary = {"success": 0, "skip": 0, "fail": 0, "stopped": 0, "failed_accounts": [], "skipped_accounts": []}
         try:
             self.open_browser(use_system_chrome)
@@ -110,8 +112,6 @@ class OceanEngineRPA:
                     break
                 try:
                     self.process_account(account_id, budget, duration, allow_submit, enable_boost_strength, verify_history)
-                    if allow_submit:
-                        self.close_completed(account_id, self.page, index < len(account_ids))
                     summary["success"] += 1
                 except PendingSubmission as exc:
                     self.record_pending(summary, account_id, exc)
@@ -125,11 +125,15 @@ class OceanEngineRPA:
                         self.status(account_id, "已停止", "停止执行", note="用户停止")
                         summary["stopped"] += 1
                         break
-                    message = str(exc).splitlines()[0]
+                    message = str(exc).partition("\n")[0] or type(exc).__name__
                     self.status(account_id, "失败", "账户处理失败", note=message)
                     self.log(f"{account_id}：执行失败，已记录并继续下一个账户。原因：{traceback.format_exc()}")
                     summary["fail"] += 1
                     summary["failed_accounts"].append(account_id)
+                finally:
+                    if self.close_boost_pages:
+                        more = index < len(account_ids) and not self.stop_event.is_set()
+                        self.close_completed(account_id, self.page, more)
             self.log(
                 "全部账户处理流程结束。"
                 f"成功 {summary['success']} 个，跳过 {summary['skip']} 个，失败 {summary['fail']} 个。"
@@ -316,6 +320,9 @@ class OceanEngineRPA:
     def close_completed(self, account_id, page, more=False):
         if not self.auto_close:
             return
+        self.budget_guards.clear()
+        if page is None:
+            return
         try:
             # 持久化浏览器关闭最后一页会退出，先为下一个账户预留一页。
             if more and len(self.context.pages) == 1:
@@ -324,9 +331,9 @@ class OceanEngineRPA:
                 self.keep_browser_open = False
             if not page.is_closed():
                 page.close()
-            self.log(f"{account_id}：起量成功，已关闭任务页。")
+            self.log(f"{account_id}：本账户处理结束，已关闭任务页。")
         except Exception as exc:
-            self.log(f"{account_id}：起量已成功，关页异常，请手动关闭。{exc}")
+            self.log(f"{account_id}：关页异常，批次结束时将统一清理。{exc}")
 
     def record_pending(self, summary, account_id, exc):
         summary["pending"] = summary.get("pending", 0) + 1
@@ -1521,7 +1528,7 @@ class OceanEngineRPA:
             raise RuntimeError("用户停止执行")
 
     def cleanup_browser(self):
-        if self.context is not None and (self.keep_browser_open or self.active_seq is not None):
+        if not self.close_boost_pages and self.context is not None and (self.keep_browser_open or self.active_seq is not None):
             self.log("测试模式保留浏览器窗口，方便你检查并手动提交。")
             wait_for_user_close(self.context, self.log, self.budget_guards)
             self.keep_browser_open = False
@@ -1645,7 +1652,7 @@ class App:
         ttk.Label(options, text="消耗范围").pack(side=LEFT)
         ttk.Combobox(options, state="readonly", width=19, values=RANGES,
                      textvariable=self.spend_range).pack(side=LEFT, padx=(8, 16))
-        ttk.Checkbutton(options, text="起量成功后自动关闭网页", variable=self.auto_close).pack(side=LEFT)
+        ttk.Checkbutton(options, text="每个账户起量结束后自动关页（含失败）", variable=self.auto_close).pack(side=LEFT)
         ttk.Checkbutton(options, text="开启提高起量力度 / 放量探索（按账户表单）",
                         variable=self.enable_boost_strength).pack(side=LEFT, padx=16)
         ttk.Checkbutton(

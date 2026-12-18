@@ -10,7 +10,7 @@ from playwright.sync_api import sync_playwright
 
 from boost_dates import bounds, RANGES
 from boost_result import PendingSubmission
-from oceanengine_rpa_desktop import App, OceanEngineRPA, Tk
+from oceanengine_rpa_desktop import App, OceanEngineRPA, SkipAccount, Tk
 
 
 def runner():
@@ -68,18 +68,48 @@ class OptionTests(unittest.TestCase):
             ui.export_log()
             write.assert_not_called()
 
-    def test_close_only_submitted_success(self):
-        for submit, enabled, error in [(True, True, None), (False, True, None),
-                                       (True, False, None), (True, True, PendingSubmission("未知")),
-                                       (True, True, RuntimeError("异常"))]:
+    def test_close_all_boost_outcomes(self):
+        for submit, enabled, error, outcome in [
+            (True, True, None, "success"), (False, True, None, "success"),
+            (True, False, None, "success"), (True, False, RuntimeError("异常"), "fail"),
+            (True, True, PendingSubmission("未知"), "pending"),
+            (True, True, SkipAccount("跳过"), "skip"), (True, True, RuntimeError("异常"), "fail")
+        ]:
             r = runner()
             r.auto_close = enabled
-            r.page = Mock()
-            r.page.is_closed.return_value = False
-            r.open_browser = r.cleanup_browser = Mock()
+            page = r.page = Mock()
+            page.is_closed.return_value = False
+            r.open_browser = Mock()
+            r.context = Mock()
             r.process_account = Mock(side_effect=error)
-            r.run(["123"], "999999", "24", False, submit, True)
-            self.assertEqual(r.page.close.call_count, int(enabled and submit and not error))
+            with patch("oceanengine_rpa_desktop.wait_for_user_close") as wait:
+                r.run(["123"], "999999", "24", False, submit, True)
+            self.assertEqual(page.close.call_count, int(enabled))
+            self.assertEqual(wait.call_count, int(not enabled))
+            summary = next(v for k, v in r.ui_queue.queue if k == "summary")
+            self.assertEqual(summary[outcome], 1)
+            self.assertEqual(r.ui_queue.queue[-1][0], "finished")
+
+    def test_stop_and_close_error_do_not_block_cleanup(self):
+        r = runner()
+        r.open_browser = Mock()
+        ctx = r.context = Mock()
+        page = r.page = Mock()
+        page.is_closed.return_value = False
+        page.close.side_effect = RuntimeError("关页失败")
+
+        def stop(*args):
+            r.stop_event.set()
+            r.check_stop()
+
+        r.process_account = Mock(side_effect=stop)
+        with patch("oceanengine_rpa_desktop.wait_for_user_close") as wait:
+            r.run(["1", "2"], "6000", "24", False, True, True)
+        wait.assert_not_called()
+        page.close.assert_called_once()
+        ctx.new_page.assert_not_called()
+        ctx.close.assert_called_once()
+        self.assertEqual(r.ui_queue.queue[-1][0], "finished")
 
     def test_next_account_survives_last_tab_close(self):
         r = runner()
