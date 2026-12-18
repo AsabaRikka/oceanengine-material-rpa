@@ -2,12 +2,12 @@
 import re
 import time
 from contextlib import contextmanager
-from datetime import date
 from decimal import Decimal
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Error as PlaywrightError, expect
 
+from boost_dates import apply_range
 from boost_form import BoostForm
 
 LIMIT = 100
@@ -65,7 +65,8 @@ def confirm_in(drawer):
 
 
 class BoostFlow:
-    def __init__(self, page, check_stop, log):
+    def __init__(self, page, check_stop, log, spend_range="今天"):
+        self.spend_range = spend_range
         self.page, self.check_stop, self.log = page, check_stop, log
         self.form = self.drawer(TITLE)
         self.picker = self.drawer("添加素材")
@@ -110,12 +111,11 @@ class BoostFlow:
         expect(self.form.get_by_text("已添加：0/100", exact=True)).to_be_visible()
         self.form.get_by_role("button", name="添加项目已选素材").click()
         pick = self.picker
-        today = date.today().isoformat()
-        for label in ("请选择开始日期", "请选择结束日期"):
-            expect(pick.get_by_placeholder(label)).to_have_value(today, timeout=15000)
         expect(pick.locator(".ovui-tabs__tab--active").get_by_text("视频", exact=True)).to_be_visible()
         expect(self.right.get_by_text("已选(0/100)", exact=True)).to_be_visible()
         total = pick.get_by_text(re.compile(r"^共\s*[\d,]+\s*条记录$"))
+        expect(total).to_be_visible(timeout=15000)
+        apply_range(self.page, pick, self.spend_range, self.log)
         expect(total).to_be_visible(timeout=15000)
         count = int(re.search(r"[\d,]+", total.inner_text())[0].replace(",", ""))
         if not count:
@@ -223,7 +223,7 @@ class BoostFlow:
             selected = self.select_page(values, before)
             if not before <= selected or not (selected - before) <= values.keys():
                 raise RuntimeError("跨页已选素材丢失或出现非本页素材")
-            self.log(f"今日消耗降序，第 {number} 页新增 {len(selected-before)} 条，已选 {len(selected)}/100")
+            self.log(f"{self.spend_range}消耗降序，第 {number} 页新增 {len(selected-before)} 条，已选 {len(selected)}/100")
             if len(selected) == LIMIT:
                 break
         if not selected:

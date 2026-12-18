@@ -126,6 +126,7 @@ class SubmissionReview:
                 "status": "已完成", "step": "回查确认已创建", "note": f"后台任务 {task_id}",
             })
             self.runner.log(f"{self.key.account}：回查确认任务 {task_id} 已创建，请勿重复提交。")
+            self.runner.close_completed(self.key.account, self.page)
             return None
         if self.attempts >= 2:
             self.runner.log(f"{self.key.account}：未查到匹配记录，保留原状态，未重新提交。")

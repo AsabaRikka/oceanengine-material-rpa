@@ -26,11 +26,13 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 from login_recovery import LoginRecovery
 from browser_review import wait_for_user_close
+from boost_dates import RANGES
+from error_log import save_log
 from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, capture_task, confirm_submission
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.4.0"
+APP_VERSION = "V2.4.1"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -52,6 +54,8 @@ class OceanEngineRPA:
         self.abort_requested = False
         self.active_seq = None
         self.budget_guards = []
+        self.spend_range = RANGES[0]
+        self.auto_close = True
         self.total_accounts = 0
 
     def emit(self, kind, payload):
@@ -106,6 +110,8 @@ class OceanEngineRPA:
                     break
                 try:
                     self.process_account(account_id, budget, duration, allow_submit, enable_boost_strength, verify_history)
+                    if allow_submit:
+                        self.close_completed(account_id, self.page, index < len(account_ids))
                     summary["success"] += 1
                 except PendingSubmission as exc:
                     self.record_pending(summary, account_id, exc)
@@ -121,7 +127,7 @@ class OceanEngineRPA:
                         break
                     message = str(exc).splitlines()[0]
                     self.status(account_id, "失败", "账户处理失败", note=message)
-                    self.log(f"{account_id}：执行失败，已记录并继续下一个账户。原因：{exc}")
+                    self.log(f"{account_id}：执行失败，已记录并继续下一个账户。原因：{traceback.format_exc()}")
                     summary["fail"] += 1
                     summary["failed_accounts"].append(account_id)
             self.log(
@@ -303,9 +309,24 @@ class OceanEngineRPA:
 
         validate_values(budget, duration)
         verify_account(self.page.url, account_id)
-        flow = BoostFlow(self.page, self.check_stop, self.log)
+        flow = BoostFlow(self.page, self.check_stop, self.log, self.spend_range)
         with flow.handle_guides():
             return self.run_boost_form(flow, account_id, budget, duration, allow_submit, enable_boost_strength, verify_history)
+
+    def close_completed(self, account_id, page, more=False):
+        if not self.auto_close:
+            return
+        try:
+            # 持久化浏览器关闭最后一页会退出，先为下一个账户预留一页。
+            if more and len(self.context.pages) == 1:
+                self.page = self.context.new_page()
+                self.page.set_default_timeout(10_000)
+                self.keep_browser_open = False
+            if not page.is_closed():
+                page.close()
+            self.log(f"{account_id}：起量成功，已关闭任务页。")
+        except Exception as exc:
+            self.log(f"{account_id}：起量已成功，关页异常，请手动关闭。{exc}")
 
     def record_pending(self, summary, account_id, exc):
         summary["pending"] = summary.get("pending", 0) + 1
@@ -325,7 +346,7 @@ class OceanEngineRPA:
             item.click(timeout=5000)
             flow.form.wait_for(timeout=15000)
 
-        with self.timed_step(account_id, "按今日消耗降序添加最多 100 条视频"):
+        with self.timed_step(account_id, f"按{self.spend_range}消耗降序添加最多 100 条视频"):
             selected = flow.add_top_videos()
         with self.timed_step(account_id, "填写并核对起量参数"):
             flow.fill(budget, duration, enable_boost_strength)
@@ -1556,6 +1577,8 @@ class App:
         self.use_system_chrome = BooleanVar(value=False)
         self.allow_submit = BooleanVar(value=False)
         self.verify_history = BooleanVar(value=False)
+        self.spend_range = StringVar(value=RANGES[0])
+        self.auto_close = BooleanVar(value=True)
         self.enable_boost_strength = BooleanVar(value=True)
         self.allow_confirm_delete_project = BooleanVar(value=False)
         self.last_task_type = "material"
@@ -1617,11 +1640,14 @@ class App:
             text="起量提交后核对后台记录（含手动确认）",
             variable=self.verify_history,
         ).pack(side=LEFT, padx=(16, 0))
-        ttk.Checkbutton(
-            config,
-            text="开启提高起量力度 / 放量探索（按账户表单）",
-            variable=self.enable_boost_strength,
-        ).pack(anchor="w", pady=(6, 0))
+        options = ttk.Frame(config)
+        options.pack(anchor="w", fill=X, pady=(6, 0))
+        ttk.Label(options, text="消耗范围").pack(side=LEFT)
+        ttk.Combobox(options, state="readonly", width=19, values=RANGES,
+                     textvariable=self.spend_range).pack(side=LEFT, padx=(8, 16))
+        ttk.Checkbutton(options, text="起量成功后自动关闭网页", variable=self.auto_close).pack(side=LEFT)
+        ttk.Checkbutton(options, text="开启提高起量力度 / 放量探索（按账户表单）",
+                        variable=self.enable_boost_strength).pack(side=LEFT, padx=16)
         ttk.Checkbutton(
             config,
             text="允许最终确认删除项目（不勾选时只停在删除确认弹窗，不点确定）",
@@ -1648,6 +1674,7 @@ class App:
         self.export_failed_button = ttk.Button(actions, text="导出跳过及失败账号", command=self.export_failed_or_skipped, state="disabled")
         self.export_failed_button.pack(side=LEFT, padx=8)
         ttk.Button(actions, text="清空日志", command=self.clear_log).pack(side=RIGHT)
+        ttk.Button(actions, text="导出报错日志", command=self.export_log).pack(side=RIGHT, padx=4)
 
         progress = ttk.LabelFrame(outer, text="执行进度", padding=8)
         progress.pack(fill=BOTH, expand=True)
@@ -1704,7 +1731,7 @@ class App:
                 return
             if self.allow_submit.get() and not messagebox.askyesno(
                 "确认提交",
-                f"将实际提交 {len(account_ids)} 个账户的起量任务，每个账户按今日消耗降序选最多 100 条视频。\n"
+                f"将实际提交 {len(account_ids)} 个账户的起量任务，每个账户按{self.spend_range.get()}消耗降序选最多 100 条视频。\n"
                 f"按账户表单填写起量预算或起量日预算 {self.budget.get()} 元（日预算按天计算），时长 {self.duration.get()} 小时，"
                 f"提高起量力度或放量探索：{'开启' if self.enable_boost_strength.get() else '关闭'}。\n如平台明确拒绝超限预算且后台核实无同名任务，将按上限补交一次。确定提交吗？",
             ):
@@ -1762,6 +1789,11 @@ class App:
         self.export_failed_button.config(state="disabled")
         rpa = OceanEngineRPA(self.ui_queue, self.stop_event)
         self.current_rpa = rpa
+        if task_type == "material":
+            rpa.spend_range = self.spend_range.get()
+            rpa.auto_close = self.auto_close.get()
+            self.append_log(f"起量设置：{rpa.spend_range}，自动关页={rpa.auto_close}，"
+                            f"提交={self.allow_submit.get()}，核验={self.verify_history.get()}")
         target = rpa.run
         args = (
             account_ids,
@@ -2008,6 +2040,20 @@ class App:
     def append_log(self, message):
         self.log_text.insert(END, f"[{time.strftime('%H:%M:%S')}] {message}\n")
         self.log_text.see(END)
+
+    def export_log(self):
+        path = filedialog.asksaveasfilename(
+            title="导出报错日志", initialdir=str(APP_DIR), initialfile="log.txt",
+            defaultextension=".txt", filetypes=[("文本文件", "*.txt")])
+        if not path:
+            return
+        try:
+            rows = [self.tree.item(item, "values") for item in self.tree.get_children()]
+            save_log(path, APP_VERSION, rows, self.log_text.get("1.0", "end-1c"))
+        except OSError as exc:
+            messagebox.showerror("日志导出失败", str(exc))
+            return
+        self.append_log("已导出脱敏报错日志。")
 
     def clear_log(self):
         self.log_text.delete("1.0", END)
