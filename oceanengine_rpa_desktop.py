@@ -32,7 +32,7 @@ from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, captu
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.4.1"
+APP_VERSION = "V2.4.2"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"

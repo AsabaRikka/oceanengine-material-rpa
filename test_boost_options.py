@@ -27,9 +27,20 @@ class OptionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bounds("", day)
 
+    def test_last_thirty_days(self):
+        label = "最近30天（不含今天）"
+        self.assertIn(label, RANGES)
+        self.assertEqual(bounds(label, date(2026, 1, 5)), (date(2025, 12, 6), date(2026, 1, 4)))
+        self.assertEqual(bounds(label, date(2024, 3, 1)), (date(2024, 1, 31), date(2024, 2, 29)))
+
     def test_ui_and_export(self):
         root = Tk()
         self.addCleanup(root.destroy)
+        def cancel_callbacks():
+            for callback in root.tk.call("after", "info"):
+                root.after_cancel(callback)
+
+        self.addCleanup(cancel_callbacks)
         ui = App(root)
         root.update()
         self.assertTrue(ui.auto_close.get())
