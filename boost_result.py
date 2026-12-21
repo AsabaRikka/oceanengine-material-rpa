@@ -152,7 +152,9 @@ def confirm_submission(runner, flow, key, selected, hours, boost, *, verify_hist
             if not verify_history and (attempt or not lowered):
                 if outcome == "rejected" or lowered:
                     raise PendingSubmission("平台提示创建失败，未核对后台，请查看页面")
-                raise ClickedOnly("已点击确定，未核对后台记录")
+                if outcome == "lookup" and not flow.form.is_visible():
+                    return "已点击确定，流程完成"
+                raise ClickedOnly("已点击确定，表单未关闭，请检查页面")
             if lowered:
                 amounts.append(guard.amount)
             runner.log("正在核对同一项目的素材起量任务记录。")

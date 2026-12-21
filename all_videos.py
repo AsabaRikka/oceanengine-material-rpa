@@ -6,7 +6,7 @@ from collections import defaultdict
 from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
 from boost_flow import BoostFlow, LIMIT, PageSizeError, PendingSubmission, confirm_in, verify_account
-from boost_result import ClickedOnly, capture_task, confirm_submission
+from boost_result import capture_task, confirm_submission
 
 
 PROJECT = re.compile(r"项目ID\s*[:：]\s*(\d+)")
@@ -308,13 +308,7 @@ class AllVideos:
             self.progress(f"{tag} {len(selected)} 条，任务名 {key.name}")
             result = "已填表，未提交"
             if flow.finish(self.account, selected, budget, hours, boost, submit):
-                try:
-                    result = confirm_submission(self.r, flow, key, selected, hours, boost, verify_history=verify)
-                except ClickedOnly:
-                    if flow.form.is_visible():
-                        raise
-                    self.uncertain += 1
-                    result = "已点击确定，结果待核实"
+                result = confirm_submission(self.r, flow, key, selected, hours, boost, verify_history=verify)
             self.done += 1
             self.videos += len(selected)
             self.progress(f"{tag} {result}，预算 {flow.controls.budget_guard.amount} 元")
@@ -335,8 +329,11 @@ class AllVideos:
                 self.progress(f"项目 {project} 中断：{exc}")
             if self.r.stop_event.is_set():
                 break
-        note = (f"共 {len(projects)} 个项目，跳过 {skipped} 个，处理 {self.done} 批 {self.videos} 条视频，"
-                f"待核实 {self.uncertain} 批，异常 {len(errors)} 个项目")
+        note = (f"共 {len(projects)} 个项目，跳过 {skipped} 个，处理 {self.done} 批 {self.videos} 条视频")
+        if self.uncertain:
+            note += f"，待核实 {self.uncertain} 批"
+        if errors:
+            note += f"，异常 {len(errors)} 个项目"
         if self.uncertain or (errors and submit and self.done):
             raise PendingSubmission(note + "，请核对调控记录，勿整户重试")
         self.r.check_stop()

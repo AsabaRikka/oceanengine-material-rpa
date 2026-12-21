@@ -34,7 +34,7 @@ from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, captu
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.7.3"
+APP_VERSION = "V2.7.4"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -78,6 +78,7 @@ class OceanEngineRPA:
                 "status": status,
                 "step": step,
                 "elapsed": elapsed,
+                "event_time": time.monotonic(),
                 "note": note,
             },
         )
@@ -1479,7 +1480,7 @@ class OceanEngineRPA:
                     if reconcile:
                         return "lowered"
                     raise RuntimeError(f"平台提示预算上限，已回填 {guard.amount} 元，未再次提交，请核对")
-                if reconcile and changed is None:
+                if reconcile and changed is None and not (visible_message and "创建" in visible_message and "失败" in visible_message):
                     return "lookup"
             if visible_message and ("创建失败" in visible_message or ("失败" in visible_message and "创建" in visible_message)):
                 if reconcile:
@@ -1595,6 +1596,7 @@ class App:
         self.worker = None
         self.current_rpa = None
         self.rows = {}
+        self.account_starts = {}
         self.account_ids = []
         self.failed_accounts = []
         self.skipped_accounts = []
@@ -1721,7 +1723,7 @@ class App:
 
         progress = ttk.LabelFrame(outer, text="执行进度", padding=8)
         progress.pack(fill=BOTH, expand=True)
-        columns = ("seq", "account", "status", "step", "elapsed", "note")
+        columns = ("seq", "account", "status", "step", "elapsed", "total_elapsed", "note")
         self.tree = ttk.Treeview(progress, columns=columns, show="headings", height=4)
         for key, text, width in [
             ("seq", "序号", 70),
@@ -1729,7 +1731,8 @@ class App:
             ("status", "状态", 90),
             ("step", "当前步骤", 220),
             ("elapsed", "本步耗时", 100),
-            ("note", "备注", 340),
+            ("total_elapsed", "全步骤耗时", 110),
+            ("note", "备注", 300),
         ]:
             self.tree.heading(key, text=text)
             self.tree.column(key, width=width, anchor="w")
@@ -1837,6 +1840,7 @@ class App:
                     return
 
         self.rows.clear()
+        self.account_starts.clear()
         self.failed_accounts = []
         self.skipped_accounts = []
         self.status_by_account = {}
@@ -1845,7 +1849,7 @@ class App:
             self.tree.delete(item)
         for index, account_id in enumerate(account_ids, 1):
             self.status_by_account[account_id] = "等待中"
-            self.rows[account_id] = self.tree.insert("", END, values=(index, account_id, "等待中", "", "", ""))
+            self.rows[account_id] = self.tree.insert("", END, values=(index, account_id, "等待中", "", "", "", ""))
         self.render_queue()
         self.update_progress_text()
 
@@ -1929,6 +1933,8 @@ class App:
                 self.apply_summary(payload)
                 refresh = None
             elif kind == "finished":
+                self.refresh_elapsed()
+                self.account_starts.clear()
                 self.start_button.config(state="normal")
                 self.roi_button.config(state="normal")
                 self.delete_project_button.config(state="normal")
@@ -1939,16 +1945,40 @@ class App:
                 self.export_failed_button.config(state="normal" if has_retryable else "disabled")
         if refresh is not None:
             self.render_queue(current_account=refresh)
+        self.refresh_elapsed()
         self.root.after(100 if self.ui_queue.empty() else 5, self.drain_queue)
+
+    @staticmethod
+    def format_elapsed(seconds):
+        minutes, seconds = divmod(max(0, int(seconds)), 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours:02}:{minutes:02}:{seconds:02}"
+
+    def refresh_elapsed(self):
+        now = time.monotonic()
+        for account, start in self.account_starts.items():
+            row = self.rows[account]
+            value = self.format_elapsed(now - start)
+            if self.tree.set(row, "total_elapsed") != value:
+                self.tree.set(row, "total_elapsed", value)
 
     def update_status(self, payload, *, redraw=True):
         account_id = payload["account_id"]
         row_id = self.rows.get(account_id)
         seq = payload.get("seq") or self.get_account_seq(account_id)
         if not row_id:
-            row_id = self.tree.insert("", END, values=(seq, account_id, "", "", "", ""))
+            row_id = self.tree.insert("", END, values=(seq, account_id, "", "", "", "", ""))
             self.rows[account_id] = row_id
         status = payload.get("status", "")
+        # 用工作线程的事件时间，避免界面排队影响最终耗时。后台回查不重启计时。
+        now = payload.get("event_time", time.monotonic())
+        if status == "执行中":
+            self.account_starts.setdefault(account_id, now)
+        total_elapsed = self.tree.set(row_id, "total_elapsed")
+        if account_id in self.account_starts:
+            total_elapsed = self.format_elapsed(now - self.account_starts[account_id])
+            if status and status != "执行中":
+                del self.account_starts[account_id]
         if status:
             self.status_by_account[account_id] = status
             if status == "失败" and account_id not in self.failed_accounts:
@@ -1963,6 +1993,7 @@ class App:
                 status,
                 payload.get("step", ""),
                 payload.get("elapsed", ""),
+                total_elapsed,
                 payload.get("note", ""),
             ),
         )
@@ -1980,7 +2011,8 @@ class App:
         self.render_queue()
         self.append_log(
             f"汇总：成功 {payload.get('success', 0)} 个，"
-            f"跳过 {payload.get('skip', 0)} 个，失败 {payload.get('fail', 0)} 个，待核实 {payload.get('pending', 0)} 个。"
+            f"跳过 {payload.get('skip', 0)} 个，失败 {payload.get('fail', 0)} 个"
+            + (f"，待核实 {payload['pending']} 个。" if payload.get("pending") else "。")
         )
 
     def get_account_seq(self, account_id):
@@ -1996,9 +2028,11 @@ class App:
         skip_count = sum(1 for status in self.status_by_account.values() if status == "已跳过")
         fail_count = sum(1 for status in self.status_by_account.values() if status == "失败")
         current = current_seq or min(done_count + 1, total_count) if total_count else 0
+        pending_count = list(self.status_by_account.values()).count("待核实")
         self.progress_text.set(
             f"账户 {current}/{total_count}，已完成 {done_count}/{total_count}，"
-            f"成功 {success_count}，跳过 {skip_count}，失败 {fail_count}，待核实 {list(self.status_by_account.values()).count('待核实')}"
+            f"成功 {success_count}，跳过 {skip_count}，失败 {fail_count}"
+            + (f"，待核实 {pending_count}" if pending_count else "")
         )
 
     def render_queue(self, current_account=None):

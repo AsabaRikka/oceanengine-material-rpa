@@ -8,7 +8,6 @@ from playwright.sync_api import sync_playwright
 
 from all_videos import AllVideos, VideoPicker, batches
 from boost_flow import BoostFlow, PageSizeError, PendingSubmission
-from boost_result import ClickedOnly
 from oceanengine_rpa_desktop import App, OceanEngineRPA, Tk
 
 
@@ -127,18 +126,22 @@ class PlanTests(unittest.TestCase):
         r.page = Mock()
         job = AllVideos(r, "123")
         job.projects = Mock(return_value={"11": 1})
-        picker = Mock(total=101)
-        picker.snapshot.return_value = pages(101)
+        picker = Mock(total=945)
+        picker.snapshot.return_value = pages(945)
         picker.add.side_effect = lambda group, _: set.union(*group.values())
         picker.flow.finish.return_value = True
         picker.flow.form.is_visible.return_value = False
         job.open_picker = Mock(return_value=picker)
-        with patch("all_videos.capture_task", return_value=Mock(project="11")), patch(
-                "all_videos.confirm_submission",side_effect=ClickedOnly("已点击")) as submit:
-            with self.assertRaises(PendingSubmission):
-                job.run("6000", "24", True, True, False)
-            self.assertEqual(submit.call_count,2)
-            self.assertEqual((job.videos,job.uncertain),(101,2))
+        r.wait_for_submit_result = Mock(return_value="lookup")
+        r.status = Mock()
+        with patch("all_videos.capture_task", return_value=Mock(project="11")), patch("boost_result.lookup") as lookup:
+            self.assertTrue(job.run("6000", "24", True, True, False))
+            lookup.assert_not_called()
+            self.assertEqual(picker.flow.finish.call_count, 10)
+            self.assertEqual((job.videos, job.uncertain), (945, 0))
+            self.assertEqual(r.status.call_args.args[1], "已完成")
+            self.assertNotIn("待核实", r.status.call_args.kwargs["note"])
+            self.assertIn("10 批 945 条视频", r.status.call_args.kwargs["note"])
 
 
 class BrowserTests(unittest.TestCase):

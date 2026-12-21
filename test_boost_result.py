@@ -36,16 +36,28 @@ class HistoryTests(unittest.TestCase):
         flow = Mock()
         flow.controls.budget_guard.amount = "999999"
         rpa = runner()
-        rpa.wait_for_submit_result = Mock(side_effect=["lookup", "success", "rejected"])
+        rpa.wait_for_submit_result = Mock(side_effect=["lookup", "lookup", "success", "rejected"])
+        flow.form.is_visible.side_effect = [True, False]
         with patch("boost_result.lookup") as lookup:
             args = (rpa, flow, self.key, {"12"}, "24", True)
             with self.assertRaises(ClickedOnly):
                 confirm_submission(*args, verify_history=False)
+            self.assertIn("流程完成", confirm_submission(*args, verify_history=False))
             self.assertIn("创建成功", confirm_submission(*args, verify_history=False))
             with self.assertRaisesRegex(PendingSubmission, "平台提示创建失败"):
                 confirm_submission(*args, verify_history=False)
             lookup.assert_not_called()
             flow.finish.assert_not_called()
+
+    def test_rejection_wins_over_closed_form(self):
+        flow = Mock()
+        flow.controls.budget_guard.poll.return_value = None
+        flow.form.is_visible.return_value = False
+        rpa = runner()
+        rpa.get_visible_submit_message = Mock(return_value="任务创建失败")
+        with self.assertRaisesRegex(PendingSubmission, "平台提示创建失败"):
+            confirm_submission(rpa, flow, self.key, {"12"}, "24", True, verify_history=False)
+        flow.finish.assert_not_called()
 
     def test_duplicate_prevention_stays_on(self):
         flow = Mock()
@@ -137,6 +149,7 @@ class HistoryTests(unittest.TestCase):
         ui.account_ids = ["123", "456"]
         ui.update_status({"account_id": "123", "status": "待核实", "seq": 1})
         ui.update_status({"account_id": "456", "status": "已完成", "seq": 2})
+        self.assertIn("待核实 1", ui.progress_text.get())
         rpa = OceanEngineRPA(ui.ui_queue, ui.stop_event)
         rpa.active_seq, rpa.total_accounts = 1, 2
         flow = Mock()
@@ -157,9 +170,37 @@ class HistoryTests(unittest.TestCase):
         ui.drain_queue()
         self.assertEqual(ui.tree.item(ui.rows["123"], "values")[0:3], ("1", "123", "已完成"))
         self.assertIn("成功 2", ui.progress_text.get())
-        self.assertIn("待核实 0", ui.progress_text.get())
+        self.assertNotIn("待核实", ui.progress_text.get())
         self.assertEqual(ui.get_failed_or_skipped_accounts(), [])
         flow.finish.assert_not_called()
+
+    def test_parallel_elapsed_excludes_queue_and_freezes(self):
+        root = Tk()
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        ui = App(root)
+        ui.account_ids = ["1", "2"]
+
+        def send(account, status, at):
+            ui.update_status(dict(account_id=account, status=status, event_time=at, elapsed="0.5s"))
+
+        def elapsed(account):
+            return ui.tree.set(ui.rows[account], "total_elapsed")
+
+        send("1", "执行中", 10)
+        send("2", "等待中", 10)
+        self.assertEqual(elapsed("2"), "")
+        send("2", "执行中", 70)
+        send("1", "执行中", 71)
+        with patch("oceanengine_rpa_desktop.time.monotonic", return_value=75):
+            ui.refresh_elapsed()
+        self.assertEqual((elapsed("1"), elapsed("2")), ("00:01:05", "00:00:05"))
+        send("1", "已完成", 76)
+        send("2", "失败", 3671)
+        ui.refresh_elapsed()
+        self.assertEqual((elapsed("1"), elapsed("2")), ("00:01:06", "01:00:01"))
+        self.assertEqual(ui.tree.set(ui.rows["1"], "elapsed"), "0.5s")
+        self.assertFalse(ui.account_starts)
 
     def test_closed_drawer_is_not_proof_of_success(self):
         flow = Mock()
