@@ -1,5 +1,41 @@
 """在创建浏览器的 Playwright 线程中等待用户关窗。"""
+from contextlib import contextmanager
+from urllib.parse import parse_qs, urlsplit
+
 from playwright.sync_api import Error as PlaywrightError
+
+
+@contextmanager
+def account_tabs(page, account, log):
+    """只回收本户执行期间产生的弹窗及同户新开的投放管理页。"""
+    context = page.context
+    existing = set(context.pages)
+    popups = set()
+
+    def remember(tab):
+        popups.add(tab)
+
+    page.on("popup", remember)
+    try:
+        yield
+    finally:
+        page.remove_listener("popup", remember)
+        closed = 0
+        for tab in context.pages:
+            if tab in existing or tab.is_closed():
+                continue
+            try:
+                url = urlsplit(tab.url)
+                same_account = (url.hostname == "ad.oceanengine.com"
+                                and url.path.rstrip("/") == "/ad/web/std/manage"
+                                and parse_qs(url.query).get("aadvid") == [str(account)])
+                if tab in popups or same_account:
+                    tab.close()
+                    closed += 1
+            except (PlaywrightError, ValueError) as exc:
+                log(f"{account}：关闭关联页失败，{str(exc).splitlines()[0]}")
+        if closed:
+            log(f"{account}：已关闭 {closed} 个关联页")
 
 
 def wait_for_user_close(context, log, guards=(), stop_event=None):

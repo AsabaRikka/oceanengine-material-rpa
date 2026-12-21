@@ -18,6 +18,50 @@ def runner():
 
 
 class OptionTests(unittest.TestCase):
+    def check_tab_count(self, auto_close, worker=False):
+        r = runner()
+        r.auto_close = auto_close
+        r.all_videos = True
+        accounts = list(map(str, range(11)))
+        counts = []
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            ctx = r.context = browser.new_context()
+            ctx.route("**/*", lambda route: route.fulfill(content_type="text/html", body="<p>test</p>"))
+            kept = ctx.new_page()
+            kept.goto("https://ad.oceanengine.com/ad/web/std/manage?aadvid=0")
+            r.page = ctx.new_page()
+            r.open_browser = Mock()
+            r.open_and_wait_for_interactive_manage_page = Mock()
+            def simulate(*args):
+                counts.append(len(ctx.pages))
+                with ctx.expect_page() as opened:
+                    r.page.evaluate("() => {window.open(location.href, '_blank', 'noopener')}")
+                opened.value.wait_for_load_state()
+                with r.page.expect_popup():
+                    r.page.evaluate("() => {window.open('about:blank')}")
+                error = [None, RuntimeError("失败"), SkipAccount("跳过"),
+                         PendingSubmission("待核实")][len(counts) % 4]
+                if error:
+                    raise error
+                return True
+            r.cleanup_browser = Mock()
+            with patch("oceanengine_rpa_desktop.AllVideos") as job:
+                job.return_value.run.side_effect = simulate
+                if worker:
+                    r.run_worker("material", accounts, ("3000","24",True,True,False), True)
+                else:
+                    r.run(accounts, "3000","24",True,True,True)
+            self.assertEqual(counts, [2] * len(accounts))
+            self.assertEqual(ctx.pages, [kept] if auto_close else [kept, r.page])
+            browser.close()
+
+    def test_clean_related_tabs(self):
+        self.check_tab_count(True)
+
+    def test_keep_only_last_account(self):
+        self.check_tab_count(False)
+
     def test_dates(self):
         day = date(2024, 3, 1)
         self.assertEqual(bounds(RANGES[0], day), (day, day))

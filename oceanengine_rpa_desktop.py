@@ -25,7 +25,7 @@ for bundled_browsers_dir in (APP_DIR / "ms-playwright", APP_DIR / "_internal" / 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 from login_recovery import LoginRecovery
-from browser_review import wait_for_user_close
+from browser_review import account_tabs, wait_for_user_close
 from boost_dates import RANGES
 from all_videos import AllVideos
 from control_tasks import MODES, run_controls
@@ -34,7 +34,7 @@ from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, captu
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.6.1"
+APP_VERSION = "V2.6.2"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -301,10 +301,22 @@ class OceanEngineRPA:
 
     def process_account(self, account_id, budget, duration, allow_submit, enable_boost_strength, verify_history=False):
         self.check_stop()
-        if self.keep_browser_open:
+        if self.keep_browser_open or self.page.is_closed():
+            previous = self.page
             self.page = self.context.new_page()
             self.page.set_default_timeout(10_000)
+            self.budget_guards.clear()
+            if not previous.is_closed():
+                try:
+                    previous.close()
+                    self.log("已释放上一账户标签页，仅保留当前账户。")
+                except Exception as exc:
+                    self.log(f"释放上一账户标签页失败：{exc}")
         self.keep_browser_open = True
+        with account_tabs(self.page, account_id, self.log):
+            return self._run_account(account_id, budget, duration, allow_submit, enable_boost_strength, verify_history)
+
+    def _run_account(self, account_id, budget, duration, allow_submit, enable_boost_strength, verify_history):
         self.status(account_id, "执行中", "准备开始")
 
         with self.timed_step(account_id, "打开账户链接"):
@@ -342,7 +354,7 @@ class OceanEngineRPA:
                 self.keep_browser_open = False
             if not page.is_closed():
                 page.close()
-            self.log(f"{account_id}：本账户处理结束，已关闭任务页。")
+            self.log(f"{account_id}：本账户处理结束，已关闭任务页，窗口剩余 {len(self.context.pages)} 页。")
         except Exception as exc:
             self.log(f"{account_id}：关页异常，批次结束时将统一清理。{exc}")
 
@@ -1667,7 +1679,7 @@ class App:
         self.range_box = ttk.Combobox(options, state="readonly", width=19, values=RANGES,
                                       textvariable=self.spend_range)
         self.range_box.pack(side=LEFT, padx=(8, 16))
-        ttk.Checkbutton(options, text="每个账户起量结束后自动关页（含失败）", variable=self.auto_close).pack(side=LEFT)
+        ttk.Checkbutton(options, text="自动关页（取消仅留每窗口最后一户）", variable=self.auto_close).pack(side=LEFT)
         ttk.Checkbutton(options, text="开启提高起量力度 / 放量探索（按账户表单）",
                         variable=self.enable_boost_strength).pack(side=LEFT, padx=16)
         ttk.Checkbutton(
