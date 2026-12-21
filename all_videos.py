@@ -11,6 +11,7 @@ from boost_result import ClickedOnly, capture_task, confirm_submission
 
 PROJECT = re.compile(r"项目ID\s*[:：]\s*(\d+)")
 TOTAL = re.compile(r"共\s*([\d,]+)\s*条记录")
+ROW_IDS = r"rows=>rows.map(r=>r.cells[1]?.innerText.match(/素材ID\s*[:：]\s*(\d+)/)?.[1])"
 
 
 def batches(pages):
@@ -53,10 +54,14 @@ class VideoPicker:
         self.pager = flow.picker.locator(".ovui-pagination:visible")
         self.total = flow.prepare(ranked=False)
 
-    def read(self, number, seen=(), expected=None):
+    def read(self, number, seen=()):
         flow = self.flow
         flow.check_stop()
+        previous = []
         if self.total > LIMIT:
+            active = self.pager.locator(".ovui-page-turner__item--active:visible")
+            if active.count() and active.inner_text().strip() != str(number):
+                previous = flow.rows.evaluate_all(ROW_IDS)
             turn(self.pager, number)
         target = min(LIMIT, self.total - (number - 1) * LIMIT)
         expect(flow.rows).to_have_count(target, timeout=15000)
@@ -64,16 +69,16 @@ class VideoPicker:
         last = None
         while time.monotonic() < until:
             flow.check_stop()
-            flow.page.wait_for_timeout(250)
+            flow.page.wait_for_timeout(120)
             raw = flow.rows.evaluate_all(r"""rows=>rows.map(r=>{
-                const box=r.cells[0].querySelector('input[type=checkbox]');
-                const id=r.cells[1].innerText.match(/素材ID\s*[:：]\s*(\d+)/)?.[1];
+                const box=r.cells[0]?.querySelector('input[type=checkbox]');
+                const id=r.cells[1]?.innerText.match(/素材ID\s*[:：]\s*(\d+)/)?.[1];
                 return [id, !!box && !box.disabled && !box.closest('.ovui-checkbox--disabled,[aria-disabled=true]')];
             })""")
             items = dict(raw)
             if (raw == last and len(items) == target and None not in items
-                    and not set(seen).intersection(items)
-                    and (expected is None or items.keys() == expected.keys())):
+                    and items.keys() != set(previous)
+                    and not set(seen).intersection(items)):
                 return items
             last = raw
         raise RuntimeError(f"视频第 {number} 页数据变化或 ID 重复，停止当前项目")
@@ -90,15 +95,8 @@ class VideoPicker:
 
     def locate(self, group, pages):
         wanted = set().union(*group.values())
-        if len(wanted) != sum(map(len, group.values())) or not 0 < len(wanted) <= LIMIT:
-            raise RuntimeError("本批视频 ID 重复或数量异常")
-        if self.total == sum(map(len, pages)):
-            for n, keys in group.items():
-                rows = self.read(n)
-                if rows.keys() != pages[n-1].keys() or not all(rows[k] for k in keys):
-                    break
-            else:
-                return group, pages
+        if any(not keys.issubset(pages[n-1]) for n, keys in group.items()):
+            raise RuntimeError("重定位目标不在原批次分页内，未提交")
         self.flow.log("视频列表发生变化，按本批原始素材 ID 重新定位")
         current = self.snapshot()
         moved = {}
@@ -112,11 +110,27 @@ class VideoPicker:
         return moved, current
 
     def add(self, group, pages):
-        group, pages = self.locate(group, pages)
+        count = len(set().union(*group.values()))
+        if count != sum(map(len, group.values())) or not 0 < count <= LIMIT:
+            raise RuntimeError("本批视频 ID 重复或数量异常")
+        if self.total != sum(map(len, pages)):
+            group, pages = self.locate(group, pages)
         flow = self.flow
         selected = set()
-        for n, wanted in group.items():
-            items = self.read(n, expected=pages[n-1])
+        pending = dict(group)
+        relocated = False
+        # 正常只走一遍。若分页改变，只重新定位尚未选中的 ID。
+        while pending:
+            n = next(iter(pending))
+            wanted = pending[n]
+            items = self.read(n)
+            if items.keys() != pages[n-1].keys() or not all(items.get(k) for k in wanted):
+                if relocated:
+                    raise RuntimeError("视频分页再次变化，未提交本批")
+                pending, pages = self.locate(pending, pages)
+                relocated = True
+                continue
+            del pending[n]
             ready = {key for key, enabled in items.items() if enabled}
             if not wanted <= ready or selected.intersection(wanted):
                 raise RuntimeError("本批素材已禁选或重复，停止当前项目")
@@ -125,7 +139,7 @@ class VideoPicker:
             if ready == wanted or invert:
                 flow.table.locator("thead th").first.filter(
                     has=flow.page.locator('input[type="checkbox"]')).click()
-                if invert and ready != wanted and flow.selected() != ready:
+                if invert and ready != wanted and flow.selected(ready) != ready:
                     raise RuntimeError("本页全选结果发生变化，未提交")
                 toggle = ready - wanted
             else:
@@ -137,7 +151,7 @@ class VideoPicker:
                     expect(row).to_contain_text(key)
                     row.locator("td").first.click()
             selected.update(wanted)
-            if flow.selected() != selected:
+            if flow.selected(selected) != selected:
                 raise RuntimeError("全量起量勾选名单与本批 ID 不符，未提交")
             flow.log(f"视频第 {n} 页勾选完成，本批已选 {len(selected)} 条")
         flow.check_stop()

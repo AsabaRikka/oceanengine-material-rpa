@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 from playwright.sync_api import sync_playwright
 
 from all_videos import AllVideos, VideoPicker, batches
-from boost_flow import PendingSubmission
+from boost_flow import BoostFlow, PendingSubmission
 from boost_result import ClickedOnly
 from oceanengine_rpa_desktop import App, OceanEngineRPA, Tk
 
@@ -133,6 +133,43 @@ class BrowserTests(unittest.TestCase):
         cls.browser = pw.chromium.launch(channel="chrome", headless=True)
         cls.addClassCleanup(cls.browser.close)
 
+    def test_page_number_updates_before_rows(self):
+        p = self.browser.new_page()
+        self.addCleanup(p.close)
+        p.set_content("""
+        <div class="ovui-pagination"><ul>
+          <li class="ovui-page-turner__item ovui-page-turner__item--active">1</li>
+          <li class="ovui-page-turner__item" onclick="change(this)">2</li>
+        </ul></div><table><tbody id="data"></tbody></table>
+        <script>
+        function draw(start) {
+          data.innerHTML=Array.from({length:100},(_,i)=>
+            '<tr><td><input type="checkbox"></td><td>素材ID：'+(start+i)+'</td></tr>').join('')
+        }
+        function change(el) {
+          el.previousElementSibling.classList.remove("ovui-page-turner__item--active")
+          el.classList.add("ovui-page-turner__item--active")
+          setTimeout(()=>draw(101),750)
+        }
+        draw(1)
+        </script>""")
+        flow = Mock(page=p, rows=p.locator("tbody tr"), picker=p.locator("body"))
+        flow.prepare.return_value = 200
+        self.assertEqual(VideoPicker(flow).read(2), {str(i): True for i in range(101, 201)})
+
+    def test_selection_waits_for_exact_ids_even_when_count_matches(self):
+        p = self.browser.new_page()
+        self.addCleanup(p.close)
+        p.set_content("""
+        <div class="ovui-drawer"><div class="ovui-drawer__header">添加素材</div>
+        <div class="table-cascader-right">
+        <div class="oc-selected-panel-title-left">已选(1/100)</div><span id="chosen">ID: 12</span>
+        </div></div><script>setTimeout(()=>chosen.innerText='ID: 123',650)</script>""")
+        flow = BoostFlow(p, lambda:None, lambda _:None)
+        self.assertEqual(flow.selected({"123"}), {"123"})
+        with self.assertRaisesRegex(RuntimeError, "同步超时"):
+            flow.selected({"12"})
+
     def test_menu_requires_second_hover(self):
         p = self.browser.new_page()
         self.addCleanup(p.close)
@@ -201,7 +238,7 @@ class BrowserTests(unittest.TestCase):
         <script>document.querySelector('tbody').innerHTML=[1,2,3,4].map(i=>'<tr><td onclick="this.firstChild.checked=!this.firstChild.checked"><input type="checkbox">ID:'+i+'</td></tr>').join('')</script>""")
         flow = Mock(page=p, table=p.locator("table"), rows=p.locator("tbody tr"))
         flow.prepare.return_value = 4
-        flow.selected.side_effect=lambda:set(p.locator("tbody input:checked").evaluate_all("xs=>xs.map(x=>x.parentNode.innerText.split(':')[1])"))
+        flow.selected.side_effect=lambda expected:set(p.locator("tbody input:checked").evaluate_all("xs=>xs.map(x=>x.parentNode.innerText.split(':')[1])"))
         picker = VideoPicker(flow)
         items = dict.fromkeys("1234",True)
         picker.read = Mock(return_value=items)

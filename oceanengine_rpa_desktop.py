@@ -34,7 +34,7 @@ from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, captu
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.7.1"
+APP_VERSION = "V2.7.2"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -1913,7 +1913,9 @@ class App:
         self.append_log("正在停止，当前操作结束后将关闭任务浏览器。")
 
     def drain_queue(self):
-        while True:
+        # 限制单次事件循环的工作量，保留消息顺序，合并账户列表重绘。
+        refresh = None
+        for _ in range(80):
             try:
                 kind, payload = self.ui_queue.get_nowait()
             except queue.Empty:
@@ -1921,9 +1923,11 @@ class App:
             if kind == "log":
                 self.append_log(payload)
             elif kind == "status":
-                self.update_status(payload)
+                self.update_status(payload, redraw=False)
+                refresh = payload["account_id"]
             elif kind == "summary":
                 self.apply_summary(payload)
+                refresh = None
             elif kind == "finished":
                 self.start_button.config(state="normal")
                 self.roi_button.config(state="normal")
@@ -1933,9 +1937,11 @@ class App:
                 has_retryable = bool(self.get_failed_or_skipped_accounts())
                 self.retry_failed_button.config(state="normal" if has_retryable else "disabled")
                 self.export_failed_button.config(state="normal" if has_retryable else "disabled")
-        self.root.after(100, self.drain_queue)
+        if refresh is not None:
+            self.render_queue(current_account=refresh)
+        self.root.after(100 if self.ui_queue.empty() else 5, self.drain_queue)
 
-    def update_status(self, payload):
+    def update_status(self, payload, *, redraw=True):
         account_id = payload["account_id"]
         row_id = self.rows.get(account_id)
         seq = payload.get("seq") or self.get_account_seq(account_id)
@@ -1961,7 +1967,8 @@ class App:
             ),
         )
         self.tree.see(row_id)
-        self.render_queue(current_account=account_id)
+        if redraw:
+            self.render_queue(current_account=account_id)
         self.update_progress_text(current_seq=seq, total=payload.get("total"))
         if payload.get("step") == "回查确认已创建":
             self.append_log(f"回查更新：{self.progress_text.get()}")
@@ -2016,12 +2023,9 @@ class App:
             elif account_id == current_account or status == "执行中":
                 marker = "▶"
                 tag = "current"
-            line_start = self.queue_list.index(END)
-            self.queue_list.insert(END, f"{marker} {index}. {account_id}  {status}\n")
-            line_end = self.queue_list.index(END)
-            self.queue_list.tag_add(tag, line_start, line_end)
-            if tag == "current":
-                self.queue_list.see(line_start)
+            self.queue_list.insert(END, f"{marker} {index}. {account_id}  {status}\n", (tag,))
+            if account_id == current_account:
+                self.queue_list.see(f"{index}.0")
         self.queue_list.config(state="disabled")
 
     def get_failed_or_skipped_accounts(self):

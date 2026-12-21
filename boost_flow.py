@@ -180,9 +180,20 @@ class BoostFlow:
             last = raw
         raise RuntimeError("视频列表未刷新或翻页后出现重复素材")
 
-    def selected(self):
+    def selected(self, expected=None):
         label = self.right.locator(".oc-selected-panel-title-left")
-        self.page.wait_for_timeout(450)
+        if expected is None:
+            self.page.wait_for_timeout(450)
+        else:
+            # 数量和右侧 ID 列表可能分两次渲染，等两者同时匹配再继续。
+            for _ in range(30):
+                self.check_stop()
+                if label.inner_text().strip() == f"已选({len(expected)}/100)":
+                    actual = ids_in(self.right)
+                    if actual == expected:
+                        return actual
+                self.page.wait_for_timeout(80)
+            raise RuntimeError("等待已选数量与本批素材 ID 同步超时，未提交")
         match = re.fullmatch(r"已选\((\d+)/100\)", label.inner_text().strip())
         if not match:
             raise RuntimeError("无法识别已选数量或平台选材上限已变化")

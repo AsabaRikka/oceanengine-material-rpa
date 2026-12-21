@@ -8,6 +8,32 @@ from oceanengine_rpa_desktop import App, Tk
 
 
 class AccountQueueTests(unittest.TestCase):
+    def test_burst_yields_and_preserves_all_statuses(self):
+        root = Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        ui = App(root)
+        ui.account_ids = [str(i) for i in range(200)]
+        for i in range(1000):
+            ui.ui_queue.put(("status", dict(account_id=str(i % 200), seq=i % 200 + 1,
+                                             status="执行中" if i < 800 else "已完成")))
+        ui.ui_queue.put(("finished", None))
+        ui.start_button.config(state="disabled")
+        ui.drain_queue()
+        self.assertFalse(ui.ui_queue.empty())
+        self.assertEqual(str(ui.start_button.cget("state")), "disabled")
+        for _ in range(20):
+            if ui.ui_queue.empty():
+                break
+            ui.drain_queue()
+        self.assertTrue(ui.ui_queue.empty())
+        self.assertEqual(str(ui.start_button.cget("state")), "normal")
+        self.assertEqual(ui.status_by_account, dict.fromkeys(ui.account_ids, "已完成"))
+        self.assertIn("成功 200", ui.progress_text.get())
+        self.assertIn("success", ui.queue_list.tag_names("200.0"))
+        for cb in root.tk.call("after","info"):
+            root.after_cancel(cb)
+
     def test_distinct_accounts_keep_first_order(self):
         self.assertEqual(App.parse_account_ids("222，111 222;333\n111"), ["222", "111", "333"])
         self.assertEqual(App.parse_account_ids(" ,；"), [])
