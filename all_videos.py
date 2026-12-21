@@ -192,38 +192,59 @@ class AllVideos:
             raise RuntimeError("项目列表数量发生变化")
         return found
 
+    def reload_project_list(self):
+        self.r.check_stop()
+        verify_account(self.page.url, self.account)
+        self.page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
+        self.r.open_and_wait_for_interactive_manage_page(self.account)
+        verify_account(self.page.url, self.account)
+
     def open_picker(self, project, number):
         self.r.check_stop()
         if self.opened:
-            self.page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
-            self.r.open_and_wait_for_interactive_manage_page(self.account)
+            self.reload_project_list()
         self.opened = True
-        verify_account(self.page.url, self.account)
-        turn(self.pager, number)
         row = self.rows.filter(has_text=re.compile(rf"ID\s*[:：]\s*{project}(?!\d)"))
-        row.wait_for(timeout=15000)
-        # 重载后指针可能仍在原按钮上，先移出再触发进入事件。重试范围仅限展开菜单。
         extra = row.locator("xpath=following-sibling::tr[1]")
         entry = extra.get_by_role("button", name="素材起量", exact=True)
         item = self.page.get_by_text("新建任务", exact=True).filter(visible=True)
-        for attempt in range(1, 4):
+        # 只恢复打开菜单的步骤。选择素材、点击创建及提交均在重试范围外。
+        for attempt in range(1, 5):
             self.r.check_stop()
             verify_account(self.page.url, self.account)
-            self.page.mouse.move(4, 4)
-            self.page.wait_for_timeout(350)
+            if attempt == 3:
+                self.progress(f"项目 {project} 刷新管理页，保留当前分批进度")
+                self.reload_project_list()
             try:
-                row.locator("td").nth(2).hover(timeout=3000)
-                expect(extra).to_have_class(re.compile(r"\bcustom-active-extra-row\b"), timeout=2500)
-                entry.wait_for(timeout=2000)
+                step = "定位项目分页"
+                turn(self.pager, number)
+                step = "定位项目行"
+                row.wait_for(timeout=10000)
+                self.page.mouse.move(4, 4)
+                self.page.wait_for_timeout(350)
+                cell = row.locator("td").nth(2)
+                if attempt % 2 == 0:
+                    cell.evaluate("el=>el.scrollIntoView({block:'center',behavior:'instant'})")
+                step = "悬停项目行"
+                cell.hover(timeout=3500)
+                step = "显示项目操作栏"
+                expect(extra).to_have_class(re.compile(r"\bcustom-active-extra-row\b"), timeout=3000)
+                step = "定位素材起量按钮"
+                entry.wait_for(timeout=3000)
                 if entry.is_disabled():
                     return None
-                entry.hover(timeout=2000)
-                item.wait_for(timeout=2500)
+                step = "悬停素材起量按钮"
+                entry.hover(timeout=3000)
+                step = "等待新建任务菜单"
+                item.wait_for(timeout=3500)
                 break
             except (PlaywrightTimeout, AssertionError) as exc:
-                if attempt == 3:
-                    raise RuntimeError(f"项目 {project} 连续 3 次未能展开新建任务菜单，未提交本批") from exc
-                self.progress(f"项目 {project} 第 {attempt} 次展开起量菜单超时，重新悬停")
+                reason = next((line.strip() for line in str(exc).splitlines()
+                               if "intercepts pointer events" in line), "等待超时")
+                self.progress(f"项目 {project} 第 {attempt}/4 次{step}失败，{reason[:160]}")
+                if attempt == 4:
+                    raise RuntimeError(f"项目 {project} 刷新后仍无法{step}，未提交本批") from exc
+        verify_account(self.page.url, self.account)
         if item.is_disabled() or item.evaluate("e=>!!e.closest('[aria-disabled=true],.ovui-dropdown-item--disabled')"):
             return None
         self.r.check_stop()

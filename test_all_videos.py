@@ -150,6 +150,33 @@ class BrowserTests(unittest.TestCase):
             self.assertIs(AllVideos(Mock(page=p), "123").open_picker("11", 1), picker.return_value)
         self.assertEqual(p.evaluate("[enters, clicks]"), [2, 1])
 
+    def test_menu_recovers_after_reload_without_replaying_first_batch(self):
+        p = self.browser.new_page()
+        self.addCleanup(p.close)
+        p.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
+        <meta charset="utf-8"><table class="ovui-table"><tbody>
+        <tr class="ovui-tr"><td></td><td></td><td class="oc-promotion-product-adinfo-name">ID：11</td></tr>
+        <tr class="custom-active-extra-row"><td colspan="3">
+        <button onmouseenter="if(loads!==2) menu.hidden=false">素材起量</button></td></tr>
+        </tbody></table><button hidden id="menu" onclick="sessionStorage.clicks=+(sessionStorage.clicks||0)+1">新建任务</button>
+        <ul class="ovui-pagination"><li class="ovui-page-turner__item--active">1</li></ul>
+        <script>const loads=+(sessionStorage.loads||0)+1; sessionStorage.loads=loads</script>"""))
+        p.goto("https://ad.oceanengine.com/ad/web/std/manage?aadvid=123")
+        r = Mock(page=p)
+        job = AllVideos(r, "123")
+        with patch("all_videos.BoostFlow") as flow, patch("all_videos.VideoPicker") as picker, patch(
+                "all_videos.capture_task", return_value=Mock(project="11")), patch(
+                "all_videos.confirm_submission", return_value="创建成功") as submit:
+            flow.return_value.form.inner_text.return_value = "项目ID：11"
+            pick = picker.return_value
+            pick.total = 101
+            pick.snapshot.return_value = pages(101)
+            pick.add.side_effect = lambda group, _: set.union(*group.values())
+            pick.flow.finish.return_value = True
+            job.run_project("11", 1, "3000", "24", True, True, False)
+        self.assertEqual(p.evaluate("[loads, +sessionStorage.clicks]"), [3, 2])
+        self.assertEqual([c.args[3] for c in submit.call_args_list], [set(row) for row in pages(101)])
+
     def test_projects(self):
         p = self.browser.new_page()
         self.addCleanup(p.close)
