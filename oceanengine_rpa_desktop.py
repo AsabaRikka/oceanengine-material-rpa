@@ -27,13 +27,14 @@ from playwright.sync_api import sync_playwright
 from login_recovery import LoginRecovery
 from browser_review import wait_for_user_close
 from boost_dates import RANGES
+from all_videos import AllVideos
 from control_tasks import MODES, run_controls
 from error_log import save_log
 from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, capture_task, confirm_submission
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.5.0"
+APP_VERSION = "V2.6.0"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -56,6 +57,7 @@ class OceanEngineRPA:
         self.active_seq = None
         self.budget_guards = []
         self.spend_range = RANGES[0]
+        self.all_videos = False
         self.auto_close = True
         self.close_boost_pages = False
         self.total_accounts = 0
@@ -309,13 +311,21 @@ class OceanEngineRPA:
             self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=60_000)
 
         with self.timed_step(account_id, "等待页面加载/登录"):
-            if not self.open_and_wait_for_manage_page(account_id):
+            if self.all_videos:
+                self.open_and_wait_for_interactive_manage_page(account_id)
+            elif not self.open_and_wait_for_manage_page(account_id):
                 raise SkipAccount("未找到素材起量入口，请核对项目资格或页面变化")
 
         validate_values(budget, duration)
         verify_account(self.page.url, account_id)
         flow = BoostFlow(self.page, self.check_stop, self.log, self.spend_range)
         with flow.handle_guides():
+            if self.all_videos:
+                result = AllVideos(self, account_id).run(
+                    budget, duration, enable_boost_strength, allow_submit, verify_history)
+                if not result:
+                    raise SkipAccount("所有项目均无可起量视频或入口不可用")
+                return result
             return self.run_boost_form(flow, account_id, budget, duration, allow_submit, enable_boost_strength, verify_history)
 
     def close_completed(self, account_id, page, more=False):
@@ -1586,6 +1596,7 @@ class App:
         self.allow_submit = BooleanVar(value=False)
         self.verify_history = BooleanVar(value=False)
         self.spend_range = StringVar(value=RANGES[0])
+        self.all_videos = BooleanVar(value=False)
         self.auto_close = BooleanVar(value=True)
         self.task_filter = StringVar(value=MODES[0])
         self.confirm_tasks = BooleanVar(value=False)
@@ -1650,11 +1661,14 @@ class App:
             text="起量提交后核对后台记录（含手动确认）",
             variable=self.verify_history,
         ).pack(side=LEFT, padx=(16, 0))
+        ttk.Checkbutton(submit_options, text="全项目视频起量（每任务最多100条）",
+                        variable=self.all_videos, command=self.update_video_mode).pack(side=LEFT, padx=12)
         options = ttk.Frame(config)
         options.pack(anchor="w", fill=X, pady=(6, 0))
         ttk.Label(options, text="消耗范围").pack(side=LEFT)
-        ttk.Combobox(options, state="readonly", width=19, values=RANGES,
-                     textvariable=self.spend_range).pack(side=LEFT, padx=(8, 16))
+        self.range_box = ttk.Combobox(options, state="readonly", width=19, values=RANGES,
+                                      textvariable=self.spend_range)
+        self.range_box.pack(side=LEFT, padx=(8, 16))
         ttk.Checkbutton(options, text="每个账户起量结束后自动关页（含失败）", variable=self.auto_close).pack(side=LEFT)
         ttk.Checkbutton(options, text="开启提高起量力度 / 放量探索（按账户表单）",
                         variable=self.enable_boost_strength).pack(side=LEFT, padx=16)
@@ -1716,6 +1730,10 @@ class App:
         self.log_text = Text(log_frame, height=4, font=("Consolas", 10), bg="#111827", fg="#e5e7eb")
         self.log_text.pack(fill=BOTH, expand=True)
 
+    def update_video_mode(self):
+        self.range_box.config(state="disabled" if self.all_videos.get() else "readonly")
+        self.start_button.config(text="一键全量起量" if self.all_videos.get() else "开始素材起量")
+
     def start_material(self):
         self.last_task_type = "material"
         self.start(task_type="material")
@@ -1766,9 +1784,13 @@ class App:
             except ValueError as exc:
                 messagebox.showwarning("起量参数错误", str(exc))
                 return
+            scope = (f"将处理 {len(account_ids)} 个账户下全部项目的所有可选视频，每 100 条拆一个任务。\n"
+                     "每个任务单独使用下方预算，不均分。任务越多，总预算越高。\n"
+                     if self.all_videos.get() else
+                     f"将实际提交 {len(account_ids)} 个账户的起量任务，每个账户按{self.spend_range.get()}消耗降序选最多 100 条视频。\n")
             if self.allow_submit.get() and not messagebox.askyesno(
                 "确认提交",
-                f"将实际提交 {len(account_ids)} 个账户的起量任务，每个账户按{self.spend_range.get()}消耗降序选最多 100 条视频。\n"
+                scope +
                 f"按账户表单填写起量预算或起量日预算 {self.budget.get()} 元（日预算按天计算），时长 {self.duration.get()} 小时，"
                 f"提高起量力度或放量探索：{'开启' if self.enable_boost_strength.get() else '关闭'}。\n如平台明确拒绝超限预算且后台核实无同名任务，将按上限补交一次。确定提交吗？",
             ):
@@ -1829,8 +1851,9 @@ class App:
         self.current_rpa = rpa
         if task_type == "material":
             rpa.spend_range = self.spend_range.get()
+            rpa.all_videos = self.all_videos.get()
             rpa.auto_close = self.auto_close.get()
-            self.append_log(f"起量设置：{rpa.spend_range}，自动关页={rpa.auto_close}，"
+            self.append_log(f"起量设置：{'全项目视频，每批独立预算' if rpa.all_videos else rpa.spend_range}，自动关页={rpa.auto_close}，"
                             f"提交={self.allow_submit.get()}，核验={self.verify_history.get()}")
         target = rpa.run
         args = (

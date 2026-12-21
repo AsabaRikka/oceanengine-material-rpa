@@ -106,7 +106,7 @@ class BoostFlow:
         return self.page.locator(".ovui-drawer:visible").filter(
             has=self.page.locator(".ovui-drawer__header").get_by_text(title, exact=True))
 
-    def prepare(self):
+    def prepare(self, *, ranked=True):
         self.check_stop()
         expect(self.form.get_by_text("已添加：0/100", exact=True)).to_be_visible()
         self.form.get_by_role("button", name="添加项目已选素材").click()
@@ -115,10 +115,13 @@ class BoostFlow:
         expect(self.right.get_by_text("已选(0/100)", exact=True)).to_be_visible()
         total = pick.get_by_text(re.compile(r"^共\s*[\d,]+\s*条记录$"))
         expect(total).to_be_visible(timeout=15000)
-        apply_range(self.page, pick, self.spend_range, self.log)
+        if ranked:
+            apply_range(self.page, pick, self.spend_range, self.log)
         expect(total).to_be_visible(timeout=15000)
         count = int(re.search(r"[\d,]+", total.inner_text())[0].replace(",", ""))
         if not count:
+            if not ranked:
+                return 0
             raise RuntimeError("没有视频素材")
         size = pick.locator(".ovui-pagination input").first
         if size.is_visible() and size.input_value() != "100条/页":
@@ -126,6 +129,8 @@ class BoostFlow:
             self.page.get_by_text("100条/页", exact=True).filter(visible=True).click()
             expect(size).to_have_value("100条/页")
         expect(self.rows).to_have_count(min(count, LIMIT), timeout=15000)
+        if not ranked:
+            return count
         if self.cost.locator(".ovui-th__sorter-up--active").count():
             raise RuntimeError("页面已有消耗升序，请重置排序后再试")
         if not self.cost.locator(".ovui-th__sorter-down--active").count():

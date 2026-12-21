@@ -1,0 +1,263 @@
+"""全项目视频起量。先冻结每个项目的可选 ID，再按单任务上限分批。"""
+import re
+import time
+from collections import defaultdict
+
+from playwright.sync_api import expect
+
+from boost_flow import BoostFlow, LIMIT, PendingSubmission, confirm_in, verify_account
+from boost_result import ClickedOnly, capture_task, confirm_submission
+
+
+PROJECT = re.compile(r"项目ID\s*[:：]\s*(\d+)")
+TOTAL = re.compile(r"共\s*([\d,]+)\s*条记录")
+
+
+def batches(pages):
+    seen = set()
+    group = defaultdict(set)
+    count = 0
+    for number, items in enumerate(pages, 1):
+        for key, enabled in items.items():
+            if key in seen:
+                raise RuntimeError("视频分页重复，未提交该项目")
+            seen.add(key)
+            if enabled:
+                group[number].add(key)
+                count += 1
+                if count == LIMIT:
+                    yield dict(group)
+                    group.clear()
+                    count = 0
+    if count:
+        yield dict(group)
+
+
+def turn(pager, number):
+    active = pager.locator(".ovui-page-turner__item--active:visible")
+    if active.count() and active.inner_text().strip() == str(number):
+        return
+    button = pager.locator("li.ovui-page-turner__item").filter(has_text=re.compile(rf"^{number}$"))
+    if button.count() == 1:
+        button.click()
+    else:
+        jump = pager.locator("input:visible").last
+        jump.fill(str(number))
+        jump.press("Enter")
+    expect(active).to_have_text(str(number), timeout=15000)
+
+
+class VideoPicker:
+    def __init__(self, flow):
+        self.flow = flow
+        self.pager = flow.picker.locator(".ovui-pagination:visible")
+        self.total = flow.prepare(ranked=False)
+
+    def read(self, number, seen=(), expected=None):
+        flow = self.flow
+        flow.check_stop()
+        if self.total > LIMIT:
+            turn(self.pager, number)
+        target = min(LIMIT, self.total - (number - 1) * LIMIT)
+        expect(flow.rows).to_have_count(target, timeout=15000)
+        until = time.monotonic() + 15
+        last = None
+        while time.monotonic() < until:
+            flow.check_stop()
+            flow.page.wait_for_timeout(250)
+            raw = flow.rows.evaluate_all(r"""rows=>rows.map(r=>{
+                const box=r.cells[0].querySelector('input[type=checkbox]');
+                const id=r.cells[1].innerText.match(/素材ID\s*[:：]\s*(\d+)/)?.[1];
+                return [id, !!box && !box.disabled && !box.closest('.ovui-checkbox--disabled,[aria-disabled=true]')];
+            })""")
+            items = dict(raw)
+            if (raw == last and len(items) == target and None not in items
+                    and not set(seen).intersection(items)
+                    and (expected is None or items.keys() == expected.keys())):
+                return items
+            last = raw
+        raise RuntimeError(f"视频第 {number} 页数据变化或 ID 重复，停止当前项目")
+
+    def snapshot(self):
+        pages, seen = [], set()
+        for n in range(1, (self.total + LIMIT - 1) // LIMIT + 1):
+            rows = self.read(n, seen)
+            pages.append(rows)
+            seen.update(rows)
+        return pages
+
+    def add(self, group, pages):
+        if self.total != sum(map(len, pages)):
+            raise RuntimeError("项目视频总数变化，停止当前项目")
+        flow = self.flow
+        selected = set()
+        for n, wanted in group.items():
+            items = self.read(n, expected=pages[n-1])
+            ready = {key for key, enabled in items.items() if enabled}
+            if not wanted <= ready or selected.intersection(wanted):
+                raise RuntimeError("本批素材已禁选或重复，停止当前项目")
+            # 首个涉及的分页可以先全选再去掉上一批用过的少量视频。
+            invert = not selected and len(ready - wanted) < len(wanted)
+            if ready == wanted or invert:
+                flow.table.locator("thead th").first.filter(
+                    has=flow.page.locator('input[type="checkbox"]')).click()
+                if invert and ready != wanted and flow.selected() != ready:
+                    raise RuntimeError("本页全选结果发生变化，未提交")
+                toggle = ready - wanted
+            else:
+                toggle = wanted
+            for index, key in enumerate(items):
+                if key in toggle:
+                    flow.check_stop()
+                    row = flow.rows.nth(index)
+                    expect(row).to_contain_text(key)
+                    row.locator("td").first.click()
+            selected.update(wanted)
+            if flow.selected() != selected:
+                raise RuntimeError("全量起量勾选名单与本批 ID 不符，未提交")
+        flow.check_stop()
+        confirm_in(flow.picker).click()
+        expect(flow.picker).to_have_count(0)
+        flow.verify_added(selected)
+        return selected
+
+
+class AllVideos:
+    def __init__(self, runner, account):
+        self.r, self.account = runner, account
+        self.page = runner.page
+        self.url = f"https://ad.oceanengine.com/ad/web/std/manage?aadvid={account}"
+        self.rows = self.page.locator("table.ovui-table:visible").filter(
+            has=self.page.locator(".oc-promotion-product-adinfo-name")
+        ).first.locator("tbody tr.ovui-tr:visible:not(.ovui-t-summary)")
+        self.pager = self.page.locator(".ovui-pagination:visible")
+        self.opened = False
+        self.done = self.uncertain = self.videos = 0
+
+    def progress(self, text):
+        self.r.status(self.account, "执行中", text)
+        self.r.log(f"{self.account}：{text}")
+
+    def project_ids(self, previous=()):
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            self.r.check_stop()
+            ids = self.rows.evaluate_all(r"""rs=>rs.map(r=>
+                r.cells[2]?.innerText.match(/ID\s*[:：]\s*(\d+)/)?.[1])""")
+            if ids and None not in ids and not set(previous).intersection(ids) and len(set(ids)) == len(ids):
+                return ids
+            self.page.wait_for_timeout(200)
+        raise RuntimeError("项目列表未刷新或项目 ID 不唯一")
+
+    def projects(self):
+        verify_account(self.page.url, self.account)
+        expect(self.pager).to_contain_text(TOTAL, timeout=15000)
+        total = int(TOTAL.search(self.pager.inner_text())[1].replace(",", ""))
+        found = {}
+        number = 1
+        if total:
+            turn(self.pager, number)
+        while len(found) < total:
+            ids = self.project_ids(found)
+            found.update(dict.fromkeys(ids, number))
+            if len(found) < total:
+                number += 1
+                turn(self.pager, number)
+        if len(found) != total:
+            raise RuntimeError("项目列表数量发生变化")
+        return found
+
+    def open_picker(self, project, number):
+        self.r.check_stop()
+        if self.opened:
+            self.page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
+            self.r.open_and_wait_for_interactive_manage_page(self.account)
+        self.opened = True
+        verify_account(self.page.url, self.account)
+        turn(self.pager, number)
+        row = self.rows.filter(has_text=re.compile(rf"ID\s*[:：]\s*{project}(?!\d)"))
+        row.locator("td").nth(2).hover(timeout=15000)
+        extra = row.locator("xpath=following-sibling::tr[1]")
+        expect(extra).to_have_class(re.compile(r"\bcustom-active-extra-row\b"), timeout=8000)
+        entry = extra.get_by_role("button", name="素材起量", exact=True)
+        if not entry.count() or entry.is_disabled():
+            return None
+        entry.hover()
+        item = self.page.get_by_text("新建任务", exact=True).filter(visible=True)
+        item.wait_for(timeout=8000)
+        if item.is_disabled() or item.evaluate("e=>!!e.closest('[aria-disabled=true],.ovui-dropdown-item--disabled')"):
+            return None
+        self.r.check_stop()
+        item.click(timeout=5000)
+        flow = BoostFlow(self.page, self.r.check_stop, self.r.log)
+        flow.form.get_by_role("button", name="添加项目已选素材").wait_for(timeout=20000)
+        if PROJECT.findall(flow.form.inner_text()) != [project]:
+            raise RuntimeError("表单的项目 ID 不匹配，未提交")
+        return VideoPicker(flow)
+
+    def run_project(self, project, number, budget, hours, boost, submit, verify):
+        picker = self.open_picker(project, number)
+        if picker is None:
+            self.progress(f"项目 {project} 未开放起量，已跳过")
+            return False
+        pages = picker.snapshot()
+        plan = list(batches(pages))
+        count = sum(sum(v.values()) for v in pages)
+        self.progress(f"项目 {project} 共 {picker.total} 条视频，可选 {count} 条，"
+                      f"跳过 {picker.total-count} 条，分 {len(plan)} 个任务，每任务 {budget} 元")
+        for index, group in enumerate(plan, 1):
+            self.r.check_stop()
+            if index > 1:
+                picker = self.open_picker(project, number)
+                if picker is None:
+                    raise RuntimeError("起量入口不可用")
+            flow = picker.flow
+            tag = f"项目 {project} 第 {index}/{len(plan)} 批"
+            self.progress(f"{tag} 正在添加视频")
+            selected = picker.add(group, pages)
+            flow.fill(budget, hours, boost)
+            key = capture_task(flow, self.account, selected)
+            if key.project != project:
+                raise RuntimeError("当前表单的项目已发生变化")
+            self.progress(f"{tag} {len(selected)} 条，任务名 {key.name}")
+            result = "已填表，未提交"
+            if flow.finish(self.account, selected, budget, hours, boost, submit):
+                try:
+                    result = confirm_submission(self.r, flow, key, selected, hours, boost, verify_history=verify)
+                except ClickedOnly:
+                    if flow.form.is_visible():
+                        raise
+                    self.uncertain += 1
+                    result = "已点击确定，结果待核实"
+            self.done += 1
+            self.videos += len(selected)
+            self.progress(f"{tag} {result}，预算 {flow.controls.budget_guard.amount} 元")
+        return bool(plan)
+
+    def run(self, budget, hours, boost, submit, verify):
+        projects = self.projects()
+        errors, skipped = [], 0
+        for project, number in projects.items():
+            try:
+                if not self.run_project(project, number, budget, hours, boost, submit, verify):
+                    skipped += 1
+            except PendingSubmission as exc:
+                self.uncertain += 1
+                self.progress(f"项目 {project} 已暂停：{exc}")
+            except Exception as exc:
+                errors.append(f"{project}：{exc}")
+                self.progress(f"项目 {project} 中断：{exc}")
+            if self.r.stop_event.is_set():
+                break
+        note = (f"共 {len(projects)} 个项目，跳过 {skipped} 个，处理 {self.done} 批 {self.videos} 条视频，"
+                f"待核实 {self.uncertain} 批，异常 {len(errors)} 个项目")
+        if self.uncertain or (errors and submit and self.done):
+            raise PendingSubmission(note + "，请核对调控记录，勿整户重试")
+        self.r.check_stop()
+        if errors:
+            raise RuntimeError(note + "，" + errors[0])
+        if not self.done:
+            return False
+        self.r.status(self.account, "已完成" if submit else "测试完成", "全项目视频起量", note=note)
+        self.r.log(f"{self.account}：{note}")
+        return True
