@@ -34,7 +34,7 @@ from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, captu
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.6.2"
+APP_VERSION = "V2.7.0"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -2145,8 +2145,19 @@ class App:
 
 
 def main():
+    global APP_DIR
+    frozen = getattr(sys, "frozen", False)
+    if frozen:
+        import lan_update
+        folder = APP_DIR
+        if lan_update.child_mode():
+            APP_DIR = folder.parent.parent
+        elif lan_update.check(folder, APP_VERSION[1:]):
+            return
     root = Tk()
     App(root)
+    if frozen and lan_update.child_mode():
+        root.after_idle(lan_update.ready, folder, APP_VERSION[1:])
     root.mainloop()
 
 

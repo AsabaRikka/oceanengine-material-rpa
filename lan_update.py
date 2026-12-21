@@ -1,0 +1,202 @@
+"""Signed LAN releases for the Windows portable build."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
+from zipfile import ZipFile
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+SERVER = "http://192.168.110.57:8797"
+PUBLIC = bytes.fromhex("e4c02b848c4bd8849bc4ccb9cc0a5304f835c2f69c97569ec4445a8fd1aa8f6b")
+EXE = "OceanEngineMaterialRPA.exe"
+PARTS = ("app", "runtime", "browser")
+BROWSER = "_internal/ms-playwright/"
+
+
+def version(value):
+    if not re.fullmatch(r"\d{1,5}\.\d{1,5}\.\d{1,5}", value):
+        raise ValueError("版本格式错误")
+    return tuple(map(int, value.split(".")))
+
+
+def files(root, part):
+    if part == "app":
+        return [EXE]
+    return sorted(p.relative_to(root).as_posix() for p in (root / "_internal").rglob("*")
+                  if p.is_file() and p.relative_to(root).as_posix().startswith(BROWSER) == (part == "browser"))
+
+
+def fingerprint(root, names):
+    h = hashlib.sha256()
+    for name in names:
+        h.update(name.encode() + b"\0")
+        with (root / name).open("rb") as f:
+            h.update(hashlib.file_digest(f, "sha256").digest())
+    return h.hexdigest()
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def fetch(name, output=None, size=None):
+    client = build_opener(ProxyHandler({}), NoRedirect())
+    with client.open(SERVER + "/" + name, timeout=10 if output else 1.5) as response:
+        if output is None:
+            return response.read(16384)
+        if not 0 < size <= 1024**3 or int(response.headers["Content-Length"]) != size:
+            raise ValueError("更新包大小异常")
+        h = hashlib.sha256()
+        with output.open("xb") as f:
+            while block := response.read(1024**2):
+                f.write(block)
+                h.update(block)
+        if output.stat().st_size != size or h.hexdigest() + ".zip" != name:
+            raise ValueError("更新包校验失败")
+
+
+def manifest():
+    data = json.loads(fetch("latest.json"))
+    payload = data["payload"].encode()
+    Ed25519PublicKey.from_public_bytes(PUBLIC).verify(bytes.fromhex(data["signature"]), payload)
+    release = json.loads(payload)
+    if release["product"] != EXE or set(release["parts"]) != set(PARTS):
+        raise ValueError("更新包不匹配")
+    version(release["version"])
+    return release
+
+
+def install(current, target, release, log):
+    # Only a fully verified directory is ever eligible for activation.
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        stage = Path(tmp) / "app"
+        stage.mkdir()
+        for part in PARTS:
+            meta = release["parts"][part]
+            names = files(current, part)
+            if names and fingerprint(current, names) == meta["tree"]:
+                for name in names:
+                    dst = stage / name
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.link(current / name, dst)
+                    except OSError:
+                        shutil.copyfile(current / name, dst)
+                log(f"复用 {part}")
+            else:
+                archive = Path(tmp) / (part + ".zip")
+                log(f"下载 {part}，{meta['size']} 字节")
+                fetch(meta["sha256"] + ".zip", archive, meta["size"])
+                with ZipFile(archive) as z:
+                    z.extractall(stage)
+        for part in PARTS:
+            names = files(stage, part)
+            if not names or fingerprint(stage, names) != release["parts"][part]["tree"]:
+                raise ValueError(f"{part} 内容校验失败")
+        stage.rename(target)
+
+
+def launch(folder, number):
+    token = uuid.uuid4().hex
+    ready = folder / (token + ".ready")
+    child = subprocess.Popen([str(folder / EXE), "--lan-child", token],
+                             env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+    started = False
+    try:
+        for _ in range(300):
+            if child.poll() is not None:
+                return False
+            if ready.exists() and ready.read_text(encoding="ascii") == number:
+                started = True
+                return True
+            time.sleep(.1)
+        return False
+    finally:
+        if not started and child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
+        try:
+            ready.unlink(missing_ok=True)
+        except OSError:
+            pass  # Unique handshake files are never reused.
+
+
+def child_mode():
+    return len(sys.argv) == 3 and sys.argv[1] == "--lan-child" and re.fullmatch("[a-f0-9]{32}", sys.argv[2])
+
+
+def ready(folder, number):
+    if child_mode():
+        tmp = folder / (sys.argv[2] + ".tmp")
+        tmp.write_text(number, encoding="ascii")
+        tmp.replace(tmp.with_suffix(".ready"))
+
+
+def switch(root, base, log):
+    cache = root / ".updates"
+    cache.mkdir(exist_ok=True)
+    pointer = cache / "active"
+    current, number = root, base
+    if pointer.exists():
+        try:
+            active = pointer.read_text(encoding="ascii").strip()
+            if version(active) > version(base) and (cache / active / EXE).is_file():
+                current, number = cache / active, active
+        except (OSError, ValueError):
+            log("本地版本指针不可用")
+    try:
+        release = manifest()
+        new = release["version"]
+        if version(new) > version(number):
+            target = cache / new
+            if target.exists():
+                for part in PARTS:
+                    if fingerprint(target, files(target, part)) != release["parts"][part]["tree"]:
+                        raise ValueError("已有缓存校验失败")
+            else:
+                install(current, target, release, log)
+            if launch(target, new):
+                try:
+                    candidate = cache / "next"
+                    candidate.write_text(new, encoding="ascii")
+                    candidate.replace(pointer)
+                except OSError:
+                    log("无法记录新版本，下次启动重新检查")
+                log("已切换至 " + new)
+                return True
+            log("新版本启动失败，回退 " + number)
+    except Exception as exc:
+        log(f"更新不可用，使用 {number}，{type(exc).__name__}")
+    if current != root:
+        return launch(current, number)
+    return False
+
+
+def check(root, base):
+    import msvcrt
+    def log(msg):
+        try:
+            with (root / "update.log").open("a", encoding="utf8") as f:
+                print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, file=f)
+        except OSError:
+            pass
+    try:
+        with (root / ".update.lock").open("a+b") as lock:
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            return switch(root, base, log)
+    except Exception as exc:
+        log(f"启动本地版本，{type(exc).__name__}")
+        return False
