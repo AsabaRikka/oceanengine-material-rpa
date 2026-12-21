@@ -20,6 +20,10 @@ class PendingSubmission(RuntimeError):
     """点击后没有可靠结论，禁止进入批量重试。"""
 
 
+class PageSizeError(RuntimeError):
+    """未选材前的分页初始化失败，允许重新打开一次空表单。"""
+
+
 def validate_values(budget, hours):
     for name, value in (("起量预算", budget), ("调控时长", hours)):
         if not re.fullmatch(r"\d+(?:\.\d+)?", value) or Decimal(value) <= 0:
@@ -123,12 +127,7 @@ class BoostFlow:
             if not ranked:
                 return 0
             raise RuntimeError("没有视频素材")
-        size = pick.locator(".ovui-pagination input").first
-        if size.is_visible() and size.input_value() != "100条/页":
-            size.click()
-            self.page.get_by_text("100条/页", exact=True).filter(visible=True).click()
-            expect(size).to_have_value("100条/页")
-        expect(self.rows).to_have_count(min(count, LIMIT), timeout=15000)
+        self.prepare_page_size(count)
         if not ranked:
             return count
         if self.cost.locator(".ovui-th__sorter-up--active").count():
@@ -137,6 +136,28 @@ class BoostFlow:
             self.cost.get_by_text("消耗(元)", exact=True).click()
         expect(self.cost.locator(".ovui-th__sorter-down--active")).to_be_visible(timeout=15000)
         return count
+
+    def prepare_page_size(self, count):
+        # 切换页容量时分页器会短暂卸载。不要把跳页输入框当作容量选择器。
+        size = self.picker.locator(".ovui-pagination:visible input:visible").first
+        target = min(count, LIMIT)
+        try:
+            if count > LIMIT or self.rows.count() != target:
+                expect(size).to_have_value(re.compile(r"^\d+\s*条/页$"), timeout=10000)
+                if size.input_value().strip() != "100条/页":
+                    self.check_stop()
+                    size.click()
+                    self.page.get_by_text("100条/页", exact=True).filter(visible=True).click()
+            until = time.monotonic() + 18
+            while time.monotonic() < until:
+                self.check_stop()
+                if self.rows.count() == target:
+                    if count <= LIMIT or size.evaluate_all("xs=>xs[0]?.value") == "100条/页":
+                        return
+                self.page.wait_for_timeout(200)
+        except (AssertionError, PlaywrightError) as exc:
+            raise PageSizeError("切换视频分页失败，尚未选材") from exc
+        raise PageSizeError(f"视频分页未就绪，预期 {target} 行，实际 {self.rows.count()} 行")
 
     def read_page(self, number, count, seen, previous):
         target = min(LIMIT, count - LIMIT * (number - 1))

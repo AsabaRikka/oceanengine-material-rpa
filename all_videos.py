@@ -5,7 +5,7 @@ from collections import defaultdict
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
-from boost_flow import BoostFlow, LIMIT, PendingSubmission, confirm_in, verify_account
+from boost_flow import BoostFlow, LIMIT, PageSizeError, PendingSubmission, confirm_in, verify_account
 from boost_result import ClickedOnly, capture_task, confirm_submission
 
 
@@ -134,14 +134,17 @@ class VideoPicker:
             ready = {key for key, enabled in items.items() if enabled}
             if not wanted <= ready or selected.intersection(wanted):
                 raise RuntimeError("本批素材已禁选或重复，停止当前项目")
-            # 首个涉及的分页可以先全选再去掉上一批用过的少量视频。
-            invert = not selected and len(ready - wanted) < len(wanted)
-            if ready == wanted or invert:
+            # 表头按页面顺序补到上限。只有截断后恰好是原定 ID 才能使用。
+            prefix = [key for key, enabled in items.items() if enabled][:LIMIT - len(selected)]
+            bulk = set(prefix) == wanted
+            invert = not bulk and not selected and len(ready - wanted) < len(wanted)
+            if bulk or invert:
                 flow.table.locator("thead th").first.filter(
                     has=flow.page.locator('input[type="checkbox"]')).click()
-                if invert and ready != wanted and flow.selected(ready) != ready:
+                if invert and flow.selected(ready) != ready:
                     raise RuntimeError("本页全选结果发生变化，未提交")
-                toggle = ready - wanted
+                toggle = ready - wanted if invert else set()
+                flow.log(f"视频第 {n} 页使用表头全选，预计新增 {len(wanted)} 条，取消 {len(toggle)} 条")
             else:
                 toggle = wanted
             for index, key in enumerate(items):
@@ -214,6 +217,14 @@ class AllVideos:
         verify_account(self.page.url, self.account)
 
     def open_picker(self, project, number):
+        try:
+            return self._open_picker(project, number)
+        except PageSizeError as exc:
+            self.r.check_stop()
+            self.progress(f"项目 {project} {exc}，重新打开本批空表单一次")
+            return self._open_picker(project, number)
+
+    def _open_picker(self, project, number):
         self.r.check_stop()
         if self.opened:
             self.reload_project_list()

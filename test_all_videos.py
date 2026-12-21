@@ -1,3 +1,4 @@
+import gc
 import queue
 import threading
 import unittest
@@ -6,7 +7,7 @@ from unittest.mock import Mock, patch
 from playwright.sync_api import sync_playwright
 
 from all_videos import AllVideos, VideoPicker, batches
-from boost_flow import BoostFlow, PendingSubmission
+from boost_flow import BoostFlow, PageSizeError, PendingSubmission
 from boost_result import ClickedOnly
 from oceanengine_rpa_desktop import App, OceanEngineRPA, Tk
 
@@ -17,6 +18,21 @@ def pages(count, disabled=()):
 
 
 class PlanTests(unittest.TestCase):
+    def test_page_size_recovery_only_once_before_selection(self):
+        job = AllVideos(Mock(), "123")
+        picker = Mock()
+        job._open_picker = Mock(side_effect=[PageSizeError("分页未就绪"), picker])
+        self.assertIs(job.open_picker("11", 1), picker)
+        self.assertEqual(job._open_picker.call_count, 2)
+        job._open_picker = Mock(side_effect=PageSizeError("仍不可用"))
+        with self.assertRaises(PageSizeError):
+            job.open_picker("11", 1)
+        self.assertEqual(job._open_picker.call_count, 2)
+        job._open_picker = Mock(side_effect=PendingSubmission("已点击"))
+        with self.assertRaises(PendingSubmission):
+            job.open_picker("11", 1)
+        job._open_picker.assert_called_once()
+
     def test_ten_batches_continue_after_success(self):
         r = Mock()
         r.stop_event.is_set.return_value = False
@@ -231,6 +247,51 @@ class BrowserTests(unittest.TestCase):
         p.goto("https://ad.oceanengine.com/ad/web/std/manage?aadvid=123")
         self.assertEqual(AllVideos(Mock(page=p),"123").projects(), {"11":1,"22":1,"33":2})
 
+    def test_header_fills_only_planned_prefix(self):
+        p = self.browser.new_page()
+        self.addCleanup(p.close)
+        p.set_content("""<table><thead><tr><th onclick="hits++"><input type=checkbox></th></tr></thead></table>
+        <script>var hits=0</script>""")
+        flow = Mock(page=p, table=p.locator("table"), rows=p.locator("tbody tr"))
+        flow.prepare.return_value = 200
+        data = pages(200, range(74, 100))
+        picker = VideoPicker(flow)
+        picker.read = Mock(side_effect=data)
+        group = next(batches(data))
+        planned = set.union(*group.values())
+        flow.selected.side_effect = [set(group[1]), planned]
+        with patch("all_videos.confirm_in"), patch("all_videos.expect"):
+            self.assertEqual(picker.add(group, data), planned)
+        self.assertEqual(p.evaluate("hits"), 2)
+        self.assertEqual(len(planned), 100)
+        picker.read = Mock(side_effect=data)
+        flow.selected.side_effect = [set(group[1]), planned - {"100"} | {"199"}]
+        with patch("all_videos.confirm_in") as confirm, self.assertRaises(RuntimeError):
+            picker.add(group, data)
+        confirm.assert_not_called()
+
+    def test_paginate_after_input_disappears(self):
+        p = self.browser.new_page()
+        self.addCleanup(p.close)
+        p.set_content("""
+        <div class=ovui-drawer><div class=ovui-drawer__header>新建素材起量调控任务</div>
+        <span>已添加：0/100</span><button>添加项目已选素材</button></div>
+        <div class=ovui-drawer><div class=ovui-drawer__header>添加素材</div>
+        <div class=ovui-tabs__tab--active>视频</div><div class=table-cascader-right>已选(0/100)</div>
+        <span>共 200 条记录</span><div class=ovui-pagination id=pager>
+        <input value="10条/页" onclick="opt.hidden=false"></div>
+        <button hidden id=opt onclick="refresh()">100条/页</button>
+        <table class=table-container-main><tbody id=data></tbody></table></div>
+        <script>function refresh(){
+          pager.innerHTML='';opt.hidden=true;
+          setTimeout(()=>{
+            pager.innerHTML='<input value="100条/页">';
+            data.innerHTML='<tr><td>1</td></tr>'.repeat(100)
+          },5300)
+        }</script>""")
+        flow = BoostFlow(p, lambda:None, lambda _:None)
+        self.assertEqual(flow.prepare(ranked=False), 200)
+
     def test_invert_and_verify(self):
         p = self.browser.new_page()
         self.addCleanup(p.close)
@@ -249,6 +310,8 @@ class BrowserTests(unittest.TestCase):
 
 class InterfaceTests(unittest.TestCase):
     def test_stop_button_after_failure_closes_browser_and_unlocks_start(self):
+        # 上一用例销毁的 Tk 变量必须由主线程回收。
+        gc.collect()
         root = Tk()
         root.withdraw()
         self.addCleanup(root.destroy)
