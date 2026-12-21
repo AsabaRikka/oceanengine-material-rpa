@@ -11,6 +11,24 @@ from oceanengine_rpa_desktop import OceanEngineRPA
 
 
 class ReviewTests(unittest.TestCase):
+    def test_stop_releases_retained_browser(self):
+        rpa = OceanEngineRPA(queue.Queue(), threading.Event())
+        rpa.active_seq = 1
+        rpa.auto_close = False
+        ctx = rpa.context = Mock()
+        page = Mock()
+        ctx.pages = [page]
+        def stop(_):
+            if rpa.stop_event.is_set():
+                self.fail("停止后仍在等待手动关窗")
+            rpa.stop_event.set()
+            rpa.abort()
+        page.wait_for_timeout.side_effect = stop
+        rpa.cleanup_browser()
+        page.wait_for_timeout.assert_called_once()
+        ctx.close.assert_called_once()
+        self.assertIsNone(rpa.context)
+
     def test_split_hours(self):
         self.assertEqual(split_duration("24"), ("1", "0"))
         self.assertEqual(split_duration("3"), ("0", "3"))

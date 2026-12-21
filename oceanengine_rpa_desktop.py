@@ -34,7 +34,7 @@ from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, captu
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.6.0"
+APP_VERSION = "V2.6.1"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -1539,9 +1539,12 @@ class OceanEngineRPA:
             raise RuntimeError("用户停止执行")
 
     def cleanup_browser(self):
-        if not self.close_boost_pages and self.context is not None and (self.keep_browser_open or self.active_seq is not None):
-            self.log("测试模式保留浏览器窗口，方便你检查并手动提交。")
-            wait_for_user_close(self.context, self.log, self.budget_guards)
+        retain = self.keep_browser_open or self.active_seq is not None
+        if retain and not self.close_boost_pages and self.context is not None and not self.stop_event.is_set():
+            try:
+                wait_for_user_close(self.context, self.log, self.budget_guards, self.stop_event)
+            except Exception as exc:
+                self.log(f"等待关窗时发生异常，继续清理任务浏览器：{exc}")
             self.keep_browser_open = False
         try:
             if self.context is not None:
@@ -1562,11 +1565,6 @@ class OceanEngineRPA:
     def abort(self):
         self.abort_requested = True
         self.keep_browser_open = False
-        try:
-            if self.context is not None:
-                self.context.close()
-        except Exception:
-            pass
 
     @staticmethod
     def format_elapsed(seconds):
@@ -1900,7 +1898,7 @@ class App:
         self.retry_failed_button.config(state="disabled")
         self.export_failed_button.config(state="disabled")
         self.stop_button.config(state="disabled")
-        self.append_log("已发送停止指令，当前步骤结束后会停止。")
+        self.append_log("正在停止，当前操作结束后将关闭任务浏览器。")
 
     def drain_queue(self):
         while True:

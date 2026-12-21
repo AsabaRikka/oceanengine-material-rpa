@@ -3,7 +3,7 @@ import re
 import time
 from collections import defaultdict
 
-from playwright.sync_api import expect
+from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
 from boost_flow import BoostFlow, LIMIT, PendingSubmission, confirm_in, verify_account
 from boost_result import ClickedOnly, capture_task, confirm_submission
@@ -80,15 +80,39 @@ class VideoPicker:
 
     def snapshot(self):
         pages, seen = [], set()
-        for n in range(1, (self.total + LIMIT - 1) // LIMIT + 1):
+        size = (self.total + LIMIT - 1) // LIMIT
+        for n in range(1, size + 1):
             rows = self.read(n, seen)
             pages.append(rows)
             seen.update(rows)
+            self.flow.log(f"扫描视频第 {n}/{size} 页，已读取 {len(seen)} 条")
         return pages
 
+    def locate(self, group, pages):
+        wanted = set().union(*group.values())
+        if len(wanted) != sum(map(len, group.values())) or not 0 < len(wanted) <= LIMIT:
+            raise RuntimeError("本批视频 ID 重复或数量异常")
+        if self.total == sum(map(len, pages)):
+            for n, keys in group.items():
+                rows = self.read(n)
+                if rows.keys() != pages[n-1].keys() or not all(rows[k] for k in keys):
+                    break
+            else:
+                return group, pages
+        self.flow.log("视频列表发生变化，按本批原始素材 ID 重新定位")
+        current = self.snapshot()
+        moved = {}
+        for n, rows in enumerate(current, 1):
+            keys = {k for k in wanted.intersection(rows) if rows[k]}
+            if keys:
+                moved[n] = keys
+        missing = len(wanted) - sum(map(len, moved.values()))
+        if missing:
+            raise RuntimeError(f"本批有 {missing} 条视频已消失或禁选，未提交")
+        return moved, current
+
     def add(self, group, pages):
-        if self.total != sum(map(len, pages)):
-            raise RuntimeError("项目视频总数变化，停止当前项目")
+        group, pages = self.locate(group, pages)
         flow = self.flow
         selected = set()
         for n, wanted in group.items():
@@ -115,6 +139,7 @@ class VideoPicker:
             selected.update(wanted)
             if flow.selected() != selected:
                 raise RuntimeError("全量起量勾选名单与本批 ID 不符，未提交")
+            flow.log(f"视频第 {n} 页勾选完成，本批已选 {len(selected)} 条")
         flow.check_stop()
         confirm_in(flow.picker).click()
         expect(flow.picker).to_have_count(0)
@@ -176,15 +201,29 @@ class AllVideos:
         verify_account(self.page.url, self.account)
         turn(self.pager, number)
         row = self.rows.filter(has_text=re.compile(rf"ID\s*[:：]\s*{project}(?!\d)"))
-        row.locator("td").nth(2).hover(timeout=15000)
+        row.wait_for(timeout=15000)
+        # 重载后指针可能仍在原按钮上，先移出再触发进入事件。重试范围仅限展开菜单。
         extra = row.locator("xpath=following-sibling::tr[1]")
-        expect(extra).to_have_class(re.compile(r"\bcustom-active-extra-row\b"), timeout=8000)
         entry = extra.get_by_role("button", name="素材起量", exact=True)
-        if not entry.count() or entry.is_disabled():
-            return None
-        entry.hover()
         item = self.page.get_by_text("新建任务", exact=True).filter(visible=True)
-        item.wait_for(timeout=8000)
+        for attempt in range(1, 4):
+            self.r.check_stop()
+            verify_account(self.page.url, self.account)
+            self.page.mouse.move(4, 4)
+            self.page.wait_for_timeout(350)
+            try:
+                row.locator("td").nth(2).hover(timeout=3000)
+                expect(extra).to_have_class(re.compile(r"\bcustom-active-extra-row\b"), timeout=2500)
+                entry.wait_for(timeout=2000)
+                if entry.is_disabled():
+                    return None
+                entry.hover(timeout=2000)
+                item.wait_for(timeout=2500)
+                break
+            except (PlaywrightTimeout, AssertionError) as exc:
+                if attempt == 3:
+                    raise RuntimeError(f"项目 {project} 连续 3 次未能展开新建任务菜单，未提交本批") from exc
+                self.progress(f"项目 {project} 第 {attempt} 次展开起量菜单超时，重新悬停")
         if item.is_disabled() or item.evaluate("e=>!!e.closest('[aria-disabled=true],.ovui-dropdown-item--disabled')"):
             return None
         self.r.check_stop()
@@ -207,12 +246,13 @@ class AllVideos:
                       f"跳过 {picker.total-count} 条，分 {len(plan)} 个任务，每任务 {budget} 元")
         for index, group in enumerate(plan, 1):
             self.r.check_stop()
+            tag = f"项目 {project} 第 {index}/{len(plan)} 批"
             if index > 1:
+                self.progress(f"{tag} 正在重新打开起量表单")
                 picker = self.open_picker(project, number)
                 if picker is None:
                     raise RuntimeError("起量入口不可用")
             flow = picker.flow
-            tag = f"项目 {project} 第 {index}/{len(plan)} 批"
             self.progress(f"{tag} 正在添加视频")
             selected = picker.add(group, pages)
             flow.fill(budget, hours, boost)

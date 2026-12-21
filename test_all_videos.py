@@ -17,6 +17,42 @@ def pages(count, disabled=()):
 
 
 class PlanTests(unittest.TestCase):
+    def test_ten_batches_continue_after_success(self):
+        r = Mock()
+        r.stop_event.is_set.return_value = False
+        job = AllVideos(r, "123")
+        job.projects = Mock(return_value={"11": 1})
+        picker = Mock(total=1000)
+        picker.snapshot.return_value = pages(1000)
+        picker.add.side_effect = lambda group, _: set.union(*group.values())
+        picker.flow.finish.return_value = True
+        job.open_picker = Mock(return_value=picker)
+        with patch("all_videos.capture_task", return_value=Mock(project="11")), patch(
+                "all_videos.confirm_submission", return_value="页面确认创建成功") as submit:
+            self.assertTrue(job.run("3000", "24", True, True, False))
+        self.assertEqual((job.done, job.videos, job.open_picker.call_count, submit.call_count),
+                         (10, 1000, 10, 10))
+        self.assertEqual([call.args[1] for call in picker.flow.finish.call_args_list],
+                         [set(page) for page in pages(1000)])
+
+    def test_relocate_original_ids_only(self):
+        flow = Mock()
+        flow.prepare.return_value = 101
+        picker = VideoPicker(flow)
+        initial = pages(201)
+        current = initial[1:]
+        picker.snapshot = Mock(return_value=current)
+        group = {2: set(initial[1])}
+        self.assertEqual(picker.locate(group, initial)[0], {1: group[2]})
+        picker.total = 201
+        picker.read = Mock(return_value=initial[0])
+        picker.snapshot.return_value = [initial[1], initial[0], initial[2]]
+        self.assertEqual(picker.locate(group, initial)[0], {1: group[2]})
+        picker.snapshot.return_value = pages(201, [100])
+        with self.assertRaisesRegex(RuntimeError, "1 条视频"):
+            picker.add(group, initial)
+        flow.verify_added.assert_not_called()
+
     def test_full_tail_and_gaps(self):
         for total, disabled, sizes in [(0, [], []), (100, [], [100]), (431, [], [100]*4+[31]),
                                        (431, range(0, 240, 10), [100]*4+[7]),
@@ -97,6 +133,23 @@ class BrowserTests(unittest.TestCase):
         cls.browser = pw.chromium.launch(channel="chrome", headless=True)
         cls.addClassCleanup(cls.browser.close)
 
+    def test_menu_requires_second_hover(self):
+        p = self.browser.new_page()
+        self.addCleanup(p.close)
+        p.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
+        <meta charset="utf-8"><table class="ovui-table"><tbody>
+        <tr class="ovui-tr"><td></td><td></td><td class="oc-promotion-product-adinfo-name">ID：11</td></tr>
+        <tr class="custom-active-extra-row"><td colspan="3">
+        <button onmouseenter="if(++enters===2) menu.hidden=false">素材起量</button></td></tr>
+        </tbody></table><button hidden id="menu" onclick="clicks++">新建任务</button>
+        <ul class="ovui-pagination"><li class="ovui-page-turner__item--active">1</li></ul>
+        <script>var enters=0, clicks=0</script>"""))
+        p.goto("https://ad.oceanengine.com/ad/web/std/manage?aadvid=123")
+        with patch("all_videos.BoostFlow") as flow, patch("all_videos.VideoPicker") as picker:
+            flow.return_value.form.inner_text.return_value = "项目ID：11"
+            self.assertIs(AllVideos(Mock(page=p), "123").open_picker("11", 1), picker.return_value)
+        self.assertEqual(p.evaluate("[enters, clicks]"), [2, 1])
+
     def test_projects(self):
         p = self.browser.new_page()
         self.addCleanup(p.close)
@@ -131,6 +184,44 @@ class BrowserTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.TestCase):
+    def test_stop_button_after_failure_closes_browser_and_unlocks_start(self):
+        root = Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        ui = App(root)
+        runner = ui.current_rpa = OceanEngineRPA(ui.ui_queue, ui.stop_event)
+        runner.auto_close = False
+        waiting = threading.Event()
+        closed = threading.Event()
+        def open_local(_):
+            runner.playwright = sync_playwright().start()
+            runner.browser = runner.playwright.chromium.launch(channel="chrome", headless=True)
+            runner.context = runner.browser.new_context()
+            runner.page = runner.context.new_page()
+            runner.page.on("close", lambda _: closed.set())
+        log = runner.log
+        def observe(msg):
+            if "任务窗口已保留" in msg:
+                waiting.set()
+            log(msg)
+        runner.log = observe
+        runner.open_browser = open_local
+        runner.process_account = Mock(side_effect=RuntimeError("模拟菜单超时"))
+        ui.start_button.config(state="disabled")
+        ui.stop_button.config(state="normal")
+        worker = threading.Thread(target=runner.run, args=(["123"], "3000", "24", True, False, True), daemon=True)
+        worker.start()
+        self.addCleanup(ui.stop_event.set)
+        self.assertTrue(waiting.wait(15))
+        ui.stop_button.invoke()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(closed.is_set())
+        ui.drain_queue()
+        self.assertEqual(str(ui.start_button.cget("state")), "normal")
+        for cb in root.tk.call("after","info"):
+            root.after_cancel(cb)
+
     def test_opt_in(self):
         root = Tk()
         self.addCleanup(root.destroy)
