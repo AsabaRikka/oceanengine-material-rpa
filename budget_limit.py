@@ -11,10 +11,15 @@ LIMIT = re.compile(
 )
 
 
+MINIMUM = re.compile(r"预算\s*(?:不能低于|不得低于|不可低于|不低于|不能小于|不得小于|最低为|下限)")
+
+
 def parse_limit(message):
     text = re.sub(r"\s+", "", message)
     # 行内提示和抽屉底部的按钮有时被浏览器读成同一行。
     text = re.sub(r"(?:取消)?确定$", "", text)
+    if MINIMUM.search(text):
+        raise RuntimeError(f"平台预算校验失败：{text[:160]}（未自动调高预算）")
     if not HINT.search(text):
         return None
     matches = LIMIT.findall(text)
@@ -43,7 +48,7 @@ class BudgetGuard:
             const regions = [el.closest('.oc-row'), drawer.querySelector('.oc-drawer-footer')];
             return regions.filter(node => node && node.getClientRects().length)
                 .flatMap(node => node.innerText.split('\\n'))
-                .filter(line => /预算\\s*(的?上限|不得超过|不能超过|不可超过|最高为)/.test(line))
+                .filter(line => /预算\\s*(的?上限|不得超过|不能超过|不可超过|最高为|不能低于|不得低于|不可低于|不低于|不能小于|不得小于|最低为|下限)/.test(line))
                 .join('\\n');
         }""")
 

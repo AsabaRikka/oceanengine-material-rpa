@@ -62,6 +62,20 @@ class BudgetTests(unittest.TestCase):
             money.onblur=()=>{{if ({delay}>=0 || window.clicks) setTimeout(validate,{delay})}};
           </script>""")
 
+    def test_inline_minimum_blocks_without_raising_budget(self):
+        self.render(True)
+        self.page.evaluate("""() => {
+            const warning = document.createElement('div');
+            warning.className = 'oc-typography-color-danger';
+            money.after(warning);
+            money.onblur = () => setTimeout(() => warning.innerText =
+                Number(money.value)<300 ? '起量日预算不能低于300元，请正确填写' : '', 150);
+        }""")
+        with self.assertRaisesRegex(RuntimeError, "不能低于300元"):
+            self.flow.fill("200", "4", True)
+        self.assertEqual(self.page.locator("#money").input_value(), "200")
+        self.assertEqual(self.page.evaluate("window.clicks"), 0)
+
     def test_daily_cap(self):
         self.render(True)
         self.flow.fill("999999", "24", True)

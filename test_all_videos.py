@@ -121,6 +121,34 @@ class PlanTests(unittest.TestCase):
             submit.assert_called_once()
             self.assertEqual(job.done,1)
 
+    def test_click_then_lookup_failure_keeps_cause_and_count(self):
+        r = OceanEngineRPA(queue.Queue(), threading.Event())
+        r.page = Mock()
+        job = AllVideos(r, "1234567890123456")
+        job.projects = Mock(return_value={"11": 1})
+        picker = Mock(total=101)
+        picker.snapshot.return_value = pages(101)
+        picker.add.side_effect = lambda group, _: set.union(*group.values())
+        picker.flow.finish.return_value = True
+        job.open_picker = Mock(return_value=picker)
+
+        def fail(*args, **kwargs):
+            try:
+                raise TimeoutError("Call log: locator('tr')\nAuthorization: Bearer private")
+            except TimeoutError as exc:
+                raise PendingSubmission("回查超时") from exc
+
+        with patch("all_videos.capture_task", return_value=Mock(project="11")), patch(
+                "all_videos.confirm_submission", side_effect=fail):
+            with self.assertRaisesRegex(PendingSubmission, "回查超时.*已点击 1 批 100 条视频"):
+                job.run("200", "4", True, True, True)
+        picker.flow.finish.assert_called_once()
+        text = next(v for k, v in r.ui_queue.queue if k == "log" and "[诊断]" in v)
+        for part in ("***3456", "批次=1/2", "TimeoutError", "PendingSubmission", "locator('tr')"):
+            self.assertIn(part, text)
+        self.assertRegex(text, r"all_videos\.py:\d+ in run_project")
+        self.assertNotIn("private", text)
+
     def test_closed_unverified_not_repeated(self):
         r = OceanEngineRPA(queue.Queue(), threading.Event())
         r.page = Mock()

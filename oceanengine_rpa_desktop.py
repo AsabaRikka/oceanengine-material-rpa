@@ -29,12 +29,12 @@ from browser_review import account_tabs, wait_for_user_close
 from boost_dates import RANGES
 from all_videos import AllVideos
 from control_tasks import MODES, run_controls
-from error_log import save_log
+from error_log import diagnostic, save_log
 from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, capture_task, confirm_submission
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.7.4"
+APP_VERSION = "V2.7.5"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -360,6 +360,7 @@ class OceanEngineRPA:
             self.log(f"{account_id}：关页异常，批次结束时将统一清理。{exc}")
 
     def record_pending(self, summary, account_id, exc):
+        self.log(diagnostic(exc, account_id, "提交结果异常"))
         summary["pending"] = summary.get("pending", 0) + 1
         step = "已点击确定" if isinstance(exc, ClickedOnly) else "请查看调控记录"
         self.status(account_id, "待核实", step, note=str(exc))

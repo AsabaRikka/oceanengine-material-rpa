@@ -1,5 +1,7 @@
 """生成用于排障的本地文本，过滤浏览器凭据和本机用户名。"""
 import re
+import traceback
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -19,3 +21,18 @@ def save_log(path, version, rows, messages):
     lines.extend("\t".join(map(str, row)) for row in rows)
     lines.extend(["", "执行日志", messages])
     Path(path).write_text(redact("\n".join(lines)), encoding="utf-8-sig")
+
+
+def diagnostic(exc, account, stage, *, project="", batch="", details=""):
+    """保留异常链和调用位置，不采集局部变量、源代码、页面正文或登录资料。"""
+    lines = [f"[诊断] 账户={account} 项目={project or '-'} 批次={batch or '-'} "
+             f"阶段={stage} 线程={threading.current_thread().name} {details}"]
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        lines.append(f"{type(exc).__module__}.{type(exc).__name__}: {redact(str(exc))[:2200]}")
+        for frame, number in traceback.walk_tb(exc.__traceback__):
+            code = frame.f_code
+            lines.append(f"  at {Path(code.co_filename).name}:{number} in {code.co_name}")
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return redact("\n".join(lines))

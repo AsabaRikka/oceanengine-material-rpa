@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from playwright.sync_api import Error as PlaywrightError
 
+from error_log import diagnostic
 from boost_flow import PendingSubmission, verify_account
 
 
@@ -74,18 +75,33 @@ def read_history(page, key):
 
 
 def lookup(page, key, amounts):
-    """保留原表单，在独立只读标签打开同账户同项目的「查看数据」。"""
+    """在独立标签按项目 ID 进入调控，避免依赖悬停后才出现的菜单。"""
     tab = page.context.new_page()
+    stage = "打开账户"
     try:
         tab.set_default_timeout(10000)
         tab.goto(f"https://ad.oceanengine.com/ad/web/std/manage?aadvid={key.account}",
                  wait_until="domcontentloaded", timeout=30000)
-        project = tab.locator("tr").filter(has=tab.locator(f'a[href*="/update/{key.project}?"]'))
-        project.get_by_role("button", name="素材起量", exact=True).hover(timeout=15000)
         verify_account(tab.url, key.account)
-        tab.get_by_text("查看数据", exact=True).click()
+        stage = "定位项目"
+        names = tab.locator(".oc-promotion-product-adinfo-name:visible")
+        names.first.wait_for(timeout=15000)
+        row = tab.locator("tbody tr.ovui-tr:visible:not(.ovui-t-summary)").filter(
+            has=names, has_text=re.compile(rf"\bID\s*[:：]\s*{key.project}(?!\d)"))
+        if not row.count():
+            search = tab.get_by_placeholder("输入项目ID或名称后回车搜索", exact=True)
+            search.fill(key.project)
+            search.press("Enter")
+        row.locator(".oc-promotion-product-adinfo-name").click()
+        stage = "打开调控"
+        drawer = tab.locator(".ovui-drawer:visible").filter(
+            has_text=re.compile(rf"项目ID\s*[:：]\s*{key.project}(?!\d)"))
+        drawer.get_by_text("调控", exact=True).click()
+        stage = "读取调控任务表"
         rows, complete = read_history(tab, key)
         return match_task(key, rows, amounts), complete
+    except PlaywrightError as exc:
+        raise PendingSubmission(f"回查{stage}失败：{str(exc).partition(chr(10))[0][:110]}") from exc
     finally:
         if not tab.is_closed():
             tab.close()
@@ -117,6 +133,7 @@ class SubmissionReview:
         try:
             task_id, _ = lookup(self.page, self.key, [self.original, self.guard.amount])
         except (PlaywrightError, RuntimeError) as exc:
+            self.runner.log(diagnostic(exc, self.key.account, "手动回查", project=self.key.project))
             task_id = None
             reason = str(exc).split("\n", 1)[0][:100]
             self.runner.log(f"{self.key.account}：回查未确认，{reason}")
@@ -146,6 +163,8 @@ def confirm_submission(runner, flow, key, selected, hours, boost, *, verify_hist
     try:
         for attempt in range(2):
             outcome = runner.wait_for_submit_result(guard, reconcile=True)
+            runner.log(f"{key.account}：项目 {key.project} 点击后状态={outcome}，预算={guard.amount}，"
+                       f"素材数={key.count}，后台核对={verify_history}")
             if outcome == "success":
                 return "页面确认创建成功"
             lowered = outcome == "lowered"
@@ -161,6 +180,7 @@ def confirm_submission(runner, flow, key, selected, hours, boost, *, verify_hist
             task_id, complete = lookup(flow.page, key, amounts)
             if task_id:
                 return f"后台已核实任务 {task_id}"
+            runner.log(f"{key.account}：项目 {key.project} 未匹配同名任务，列表完整={complete}，状态={outcome}")
             if attempt or not lowered or not complete:
                 break
             runner.check_stop()
@@ -177,4 +197,4 @@ def confirm_submission(runner, flow, key, selected, hours, boost, *, verify_hist
     except (PlaywrightError, RuntimeError, ArithmeticError, AssertionError) as exc:
         reason = str(exc).partition("\n")[0][:110] or "未确认提交结果"
         raise PendingSubmission(f"请核对后台记录：{reason}") from exc
-    raise PendingSubmission("提交结果待核实，未加入自动重试，请查看调控记录")
+    raise PendingSubmission(f"后台未匹配到本次任务（状态={outcome}，列表完整={complete}），未自动重试")

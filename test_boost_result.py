@@ -217,6 +217,31 @@ class HistoryTests(unittest.TestCase):
 
 
 class RejectionTests(unittest.TestCase):
+    def test_lookup_uses_project_name_without_hover_menu(self):
+        from boost_result import lookup
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, channel="chrome")
+            try:
+                page = browser.new_context().new_page()
+                now = time.strftime("%Y-%m-%d %H:%M:%S")
+                html = f"""
+                <table><tbody><tr class="ovui-tr"><td>
+                <button class="oc-promotion-product-adinfo-name" onclick="panel.hidden=false">项目</button>
+                <div>ID: 456</div></td></tr></tbody></table>
+                <div class="ovui-drawer" hidden id="panel">项目ID：456
+                <button onclick="tasks.hidden=false">调控</button>
+                <table id="tasks" hidden><thead><tr><th>任务名称</th><th>调控素材</th>
+                <th>调控预算</th><th>任务状态</th><th>创建时间</th></tr></thead>
+                <tbody><tr><td>测试任务<br>ID: 789</td><td>共100个素材</td>
+                <td>300.00</td><td>调控中</td><td>{now}</td></tr></tbody></table>共1项</div>"""
+                page.context.route("**/*", lambda route: route.fulfill(
+                    content_type="text/html; charset=utf-8", body=html))
+                key = TaskKey("123", "456", "测试任务", 100, time.time())
+                self.assertEqual(lookup(page, key, ["300"]), ("789", True))
+                self.assertEqual(page.context.pages, [page])
+            finally:
+                browser.close()
+
     def test_stale_footer_and_one_correction(self):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True, channel="chrome")

@@ -6,6 +6,7 @@ from collections import defaultdict
 from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
 from boost_flow import BoostFlow, LIMIT, PageSizeError, PendingSubmission, confirm_in, verify_account
+from error_log import diagnostic
 from boost_result import capture_task, confirm_submission
 
 
@@ -175,6 +176,7 @@ class AllVideos:
         self.pager = self.page.locator(".ovui-pagination:visible")
         self.opened = False
         self.done = self.uncertain = self.videos = 0
+        self.clicked = self.clicked_videos = 0
 
     def progress(self, text):
         self.r.status(self.account, "执行中", text)
@@ -285,6 +287,7 @@ class AllVideos:
         if picker is None:
             self.progress(f"项目 {project} 未开放起量，已跳过")
             return False
+        self.stage = "扫描视频"
         pages = picker.snapshot()
         plan = list(batches(pages))
         count = sum(sum(v.values()) for v in pages)
@@ -292,7 +295,9 @@ class AllVideos:
                       f"跳过 {picker.total-count} 条，分 {len(plan)} 个任务，每任务 {budget} 元")
         for index, group in enumerate(plan, 1):
             self.r.check_stop()
-            tag = f"项目 {project} 第 {index}/{len(plan)} 批"
+            self.batch = f"{index}/{len(plan)}"
+            self.stage = "打开起量表单"
+            tag = f"项目 {project} 第 {self.batch} 批"
             if index > 1:
                 self.progress(f"{tag} 正在重新打开起量表单")
                 picker = self.open_picker(project, number)
@@ -300,15 +305,27 @@ class AllVideos:
                     raise RuntimeError("起量入口不可用")
             flow = picker.flow
             self.progress(f"{tag} 正在添加视频")
+            self.stage = "选择视频"
             selected = picker.add(group, pages)
+            self.stage = "填写并校验预算和时长"
             flow.fill(budget, hours, boost)
+            self.stage = "读取任务标识"
             key = capture_task(flow, self.account, selected)
             if key.project != project:
                 raise RuntimeError("当前表单的项目已发生变化")
             self.progress(f"{tag} {len(selected)} 条，任务名 {key.name}")
             result = "已填表，未提交"
+            self.stage = "提交前检查及确认"
             if flow.finish(self.account, selected, budget, hours, boost, submit):
-                result = confirm_submission(self.r, flow, key, selected, hours, boost, verify_history=verify)
+                self.clicked += 1
+                self.clicked_videos += len(selected)
+                self.stage = "提交结果核对"
+                try:
+                    result = confirm_submission(self.r, flow, key, selected, hours, boost, verify_history=verify)
+                except PendingSubmission:
+                    raise
+                except Exception as exc:
+                    raise PendingSubmission(f"点击后核对异常：{type(exc).__name__}") from exc
             self.done += 1
             self.videos += len(selected)
             self.progress(f"{tag} {result}，预算 {flow.controls.budget_guard.amount} 元")
@@ -316,29 +333,36 @@ class AllVideos:
 
     def run(self, budget, hours, boost, submit, verify):
         projects = self.projects()
-        errors, skipped = [], 0
+        errors, skipped, pending = [], 0, []
         for project, number in projects.items():
+            self.stage, self.batch = "打开项目", ""
             try:
                 if not self.run_project(project, number, budget, hours, boost, submit, verify):
                     skipped += 1
-            except PendingSubmission as exc:
-                self.uncertain += 1
-                self.progress(f"项目 {project} 已暂停：{exc}")
             except Exception as exc:
-                errors.append(f"{project}：{exc}")
-                self.progress(f"项目 {project} 中断：{exc}")
+                self.r.log(diagnostic(exc, self.account, self.stage, project=project, batch=self.batch,
+                                      details=f"预算={budget} 时长={hours}h 提交={submit} 核对={verify} "
+                                              f"累计点击批数={self.clicked} 完成批数={self.done}"))
+                reason = f"{self.stage}：{str(exc).splitlines()[0][:180] if str(exc) else type(exc).__name__}"
+                if isinstance(exc, PendingSubmission):
+                    self.uncertain += 1
+                    pending.append(reason)
+                else:
+                    errors.append(reason)
+                self.progress(f"项目 {project} 中断：{reason}")
             if self.r.stop_event.is_set():
                 break
         note = (f"共 {len(projects)} 个项目，跳过 {skipped} 个，处理 {self.done} 批 {self.videos} 条视频")
         if self.uncertain:
-            note += f"，待核实 {self.uncertain} 批"
+            note = (f"已点击 {self.clicked} 批 {self.clicked_videos} 条视频，"
+                    f"完成 {self.done} 批，待核实 {self.uncertain} 批，共 {len(projects)} 个项目")
         if errors:
             note += f"，异常 {len(errors)} 个项目"
         if self.uncertain or (errors and submit and self.done):
-            raise PendingSubmission(note + "，请核对调控记录，勿整户重试")
+            raise PendingSubmission((pending or errors)[0] + "。 " + note + "，勿整户重试")
         self.r.check_stop()
         if errors:
-            raise RuntimeError(note + "，" + errors[0])
+            raise RuntimeError(errors[0] + "。 " + note)
         if not self.done:
             return False
         self.r.status(self.account, "已完成" if submit else "测试完成", "全项目视频起量", note=note)
