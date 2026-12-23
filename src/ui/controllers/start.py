@@ -9,10 +9,16 @@ class StartActions:
     def open_batches(self, groups=None):
         if self.is_running or self.is_loop_waiting or (self.worker and self.worker.is_alive()):
             return
-        from src.ui.dialogs.batch_editor import BatchEditor
-        return BatchEditor(self, groups)
+        if groups is not None:
+            return self.editor.start(retry=groups)
+        self.editor.capture()
+        return self.editor
 
     def start_material(self):
+        self.editor.capture()
+        if len(self.editor.groups)>1 or self.editor.groups[0].start:
+            return self.editor.start()
+        self.editor.flush()
         self.start(task_type="material")
 
     def start_roi(self):

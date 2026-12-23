@@ -10,6 +10,7 @@ from src.features.boost.all_videos import AllVideos
 from src.features.boost.video_picker import VideoPicker, batches
 from src.features.boost.boost_flow import BoostFlow, PageSizeError, PendingSubmission
 from src.ui.app import App
+from tests.ui_case import isolated_app
 from src.core.runner import OceanEngineRPA
 from tkinter import Tk
 
@@ -181,7 +182,7 @@ class InterfaceTests(unittest.TestCase):
         root = Tk()
         root.withdraw()
         self.addCleanup(root.destroy)
-        ui = App(root)
+        ui = isolated_app(self, root)
         runner = ui.current_rpa = OceanEngineRPA(ui.ui_queue, ui.stop_event)
         runner.auto_close = False
         waiting = threading.Event()
@@ -218,7 +219,7 @@ class InterfaceTests(unittest.TestCase):
     def test_opt_in(self):
         root = Tk()
         self.addCleanup(root.destroy)
-        ui = App(root)
+        ui = isolated_app(self, root)
         for cb in root.tk.call("after","info"):
             root.after_cancel(cb)
         self.assertFalse(ui.all_videos.get())

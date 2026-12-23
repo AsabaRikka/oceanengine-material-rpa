@@ -1,5 +1,6 @@
 from tkinter import BOTH, END, LEFT, RIGHT, TOP, BOTTOM, VERTICAL, HORIZONTAL, X, Y
-from tkinter import Canvas, Text, Frame, Label, ttk
+from src.ui.dialogs.batch_editor import BatchEditor
+from tkinter import StringVar, Canvas, Text, Frame, Label, ttk
 from src.ui.themes.ui_theme import FONT_FAMILY, MONO_FONT, PALETTE
 
 from src.models.task import RANGES
@@ -17,7 +18,7 @@ class TaskPanel(BoostPanel):
 
         ids_header = ttk.Frame(ids_body, style="Card.TFrame")
         ids_header.pack(fill=X, pady=(0, p(6)))
-        ttk.Label(ids_header, text="账户 ID 列表", style="CardTitle.TLabel").pack(side=LEFT)
+        ttk.Label(ids_header, text="账户批次", style="CardTitle.TLabel").pack(side=LEFT)
         Label(
             ids_header,
             textvariable=self.account_count_text,
@@ -32,8 +33,10 @@ class TaskPanel(BoostPanel):
             side=RIGHT, padx=(0, p(6))
         )
 
-        ttk.Button(ids_header, text="分批起量", style="Small.TButton", width=7,
-                   command=self.open_batches).pack(side=RIGHT,padx=(0,p(5)))
+        self.scope = StringVar(value="仅预览")
+        self.batch_hint = StringVar()
+        bar = ttk.Frame(ids_body,style="Card.TFrame")
+        bar.pack(fill=X)
         ids_wrap = Frame(ids_body, bg=PALETTE["border_strong"], bd=0)
         ids_wrap.pack(fill=X)
         ids_inner = Frame(ids_wrap, bg="#ffffff")
@@ -42,7 +45,7 @@ class TaskPanel(BoostPanel):
         self.ids_text = Text(
             ids_inner,
             height=3,
-            width=42,
+            width=32,
             font=(MONO_FONT, 10),
             bg="#ffffff",
             fg=PALETTE["text"],
@@ -58,13 +61,11 @@ class TaskPanel(BoostPanel):
         self.ids_text.bind("<KeyRelease>", self.on_accounts_modified)
         self.ids_text.bind("<<Paste>>", lambda _e: self.root.after(10, self.on_accounts_modified))
 
-        ttk.Label(
-            ids_body,
-            text="每行一个账户 ID（支持逗号/空格分隔），首次运行请在弹出的浏览器中完成登录。",
-            style="CardMuted.TLabel",
-            wraplength=p(410),
-            justify=LEFT,
-        ).pack(anchor="w", pady=(p(5), 0))
+        self.editor = BatchEditor(self,bar)
+        hint = ttk.Frame(ids_body,style="Card.TFrame")
+        hint.pack(fill=X,pady=(p(5),0))
+        ttk.Label(hint,textvariable=self.batch_hint,style="CardMuted.TLabel").pack(side=LEFT)
+        ttk.Label(hint,textvariable=self.editor.note,style="CardMuted.TLabel").pack(side=RIGHT)
 
         # ========== 左侧 2：任务配置选项卡卡片 ==========
         cfg_card, cfg_body = self._make_card(left_col, padding=10)
@@ -86,7 +87,7 @@ class TaskPanel(BoostPanel):
                         style="Card.TCheckbutton").pack(side=LEFT,padx=p(4))
         ttk.Button(
             global_bar,
-            text="刷新登录态",
+            text="刷新登录",
             style="Small.TButton",
             command=self.refresh_login,
         ).pack(side=RIGHT)
@@ -133,7 +134,7 @@ class TaskPanel(BoostPanel):
 
         # ----- Tab 3：ROI / 广告 / 删除项目 -----
         tab_tools = ttk.Frame(self.task_tabs, style="Card.TFrame", padding=(p(10), p(12), p(10), p(8)))
-        self.task_tabs.add(tab_tools, text="ROI / 广告 / 项目")
+        self.task_tabs.add(tab_tools, text="ROI 与广告")
 
         ttk.Label(tab_tools, text="批量修改 ROI 系数", style="CardTitle.TLabel").pack(anchor="w")
         roi_row = ttk.Frame(tab_tools, style="Card.TFrame")

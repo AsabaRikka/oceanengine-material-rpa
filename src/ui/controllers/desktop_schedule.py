@@ -29,24 +29,33 @@ class ScheduleView:
             state="normal" if (repeat_on and mode == SCHEDULE_MODE_DAILY_TIMES) else "disabled"
         )
         caption = "一键全量起量" if self.all_videos.get() else "开始素材起量"
-        self.start_button.config(text="▶ 启动定时循环起量" if repeat_on else caption)
+        count = len(self.editor.groups) if hasattr(self,"editor") else 1
+        if count > 1:
+            caption = ("启动循环" if repeat_on else "开始起量") + f"  ·  全部 {count} 批"
+        elif repeat_on:
+            caption = "启动定时起量"
+        self.start_button.config(text=caption)
+        if repeat_on:
+            self.timing.pack(fill="x",after=self.repeat_button)
+        else:
+            self.timing.pack_forget()
         if not self.is_running and not self.is_loop_waiting:
             if repeat_on:
                 self.loop_banner_title_var.set("定时循环已就绪")
                 if mode == SCHEDULE_MODE_DAILY_TIMES:
                     self.loop_banner_detail_var.set(
-                        f"定时策略：每天定点 {self.schedule_times_text.get().strip() or '未填写'} · "
+                        f"全部 {count} 批 · 每天 {self.schedule_times_text.get().strip() or '未填写'} · "
                         f"失败/跳过自动重试 {self.auto_retry_count.get().strip() or '0'} 次"
                     )
                 else:
                     self.loop_banner_detail_var.set(
-                        f"定时策略：每隔 {self.interval_minutes.get().strip() or '60'} 分钟循环一轮 · "
+                        f"全部 {count} 批跑完后等待 {self.interval_minutes.get().strip() or '60'} 分钟，再开始下一轮 · "
                         f"失败/跳过自动重试 {self.auto_retry_count.get().strip() or '0'} 次"
                     )
             else:
-                self.loop_banner_title_var.set("单次起量模式")
+                self.loop_banner_title_var.set("按顺序执行一轮")
                 self.loop_banner_detail_var.set(
-                    f"勾选左侧“是否重复起量”可开启全天定时自动起量；当前失败/跳过自动重试 {self.auto_retry_count.get().strip() or '0'} 次。"
+                    f"全部 {count} 批依次执行，完成后停止。开启重复起量可按间隔或每日定点运行。"
                 )
 
     def build_schedule_config(self):
@@ -111,6 +120,7 @@ class ScheduleView:
             self.run_lock = None
         self.plan = self.next_run_at = None
         self.loop_round = 0
+        self.run_now_button.pack_forget()
         for child in self.locked:
             child.state(["!disabled"])
         self.locked.clear()
@@ -123,15 +133,21 @@ class ScheduleView:
             if hasattr(self, name):
                 getattr(self, name).config(state="normal")
         self.sync_schedule_controls()
+        self.editor.restore_if_idle()
+        self.editor.caption()
         self._set_banner_style()
+        if self.account_ids:
+            self.loop_banner_title_var.set("已停止" if self.stop_event.is_set() else "执行结束")
+            self.loop_banner_detail_var.set("可在账户进度中双击查看明细，或切换到批次计划调整配置。")
         self.update_tray_state()
         state = "normal" if self.get_failed_or_skipped_accounts() else "disabled"
         self.retry_failed_button.config(state=state)
         self.export_failed_button.config(state=state)
 
     def begin_session(self, task_type, plan, concurrency, mode, confirmed):
-        self.lock_inputs(bool(plan and (plan.repeat_enabled or plan.auto_retry_count)))
+        self.lock_inputs(True)
         self.plan = plan
+        self.scope.set("真实提交中" if self.allow_submit.get() else "仅预览")
         self.settings = self.material_settings()
         self.dispatch_args = task_type, concurrency, mode, confirmed
         self.excluded = set()
@@ -156,6 +172,8 @@ class ScheduleView:
             self.next_run_at = datetime.now() + timedelta(seconds=delay)
         else:
             self.next_run_at = compute_next_run_time(cfg.mode, cfg.interval_minutes, cfg.schedule_times)
+        if not retry:
+            self.run_now_button.pack(fill="x",pady=(self.px(5),0))
         self.run_now_button.config(state="disabled" if retry else "normal")
         self._set_banner_style("waiting")
         self.update_tray_state()
@@ -190,6 +208,8 @@ class ScheduleView:
             self.spend_range, self.use_system_chrome, self.concurrency))
 
     def launch_round(self):
+        if self.batch_run:
+            return self.batch_run.launch()
         if self.plan and self.settings != self.material_settings():
             self.append_log("起量参数发生变化，已停止定时执行，请重新确认。")
             self.end_session()
@@ -198,6 +218,7 @@ class ScheduleView:
             self.end_session()
             return
         retry = self.is_loop_waiting and self.retry_wait
+        self.run_now_button.pack_forget()
         self.next_run_at = None
         self.is_loop_waiting = False
         self.is_running = True
@@ -215,7 +236,7 @@ class ScheduleView:
         self.skipped_accounts = []
         for account in ids:
             self.status_by_account[account] = "等待中"
-            self.tree.item(self.rows[account], values=(self.get_account_seq(account),account,"等待中","","","",""), tags=("pending",))
+            self.tree.item(self.rows[account], values=(self.get_account_seq(account),account,"等待中","","","","",self.active_label), tags=("pending",))
         self.update_progress_text()
         self.render_queue()
         self._set_banner_style("running")

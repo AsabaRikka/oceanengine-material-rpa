@@ -5,17 +5,19 @@ from tkinter import END
 
 class ProgressView:
     def reset_accounts(self, account_ids):
+        self.monitor.select(1)
         self.rows.clear()
         self.account_starts.clear()
         self.failed_accounts = []
         self.skipped_accounts = []
         self.status_by_account = {}
         self.account_ids = account_ids
+        self.active_label = "" if self.batch_run else self.editor.fields["name"].get()
         for item in self.tree.get_children():
             self.tree.delete(item)
         for index, account_id in enumerate(account_ids, 1):
             self.status_by_account[account_id] = "等待中"
-            self.rows[account_id] = self.tree.insert("", END, values=(index, account_id, "等待中", "", "", "", ""))
+            self.rows[account_id] = self.tree.insert("", END, values=(index, account_id, "等待中", "", "", "", "", self.active_label))
         self.render_queue()
         self.update_progress_text()
 
@@ -75,9 +77,7 @@ class ProgressView:
 
     def update_status(self, payload, *, redraw=True):
         account_id = payload["account_id"]
-        if self.batch_run:
-            label = self.batch_run.labels[account_id]
-            payload = dict(payload, note=f"{label}  {payload.get('note', '')}")
+        label = self.batch_run.labels.get(account_id,"") if self.batch_run else getattr(self,"active_label","")
         row_id = self.rows.get(account_id)
         seq = self.get_account_seq(account_id) or payload.get("seq")
         if not row_id:
@@ -108,7 +108,7 @@ class ProgressView:
                 payload.get("step", ""),
                 payload.get("elapsed", ""),
                 total_elapsed,
-                payload.get("note", ""),
+                payload.get("note", ""), label,
             ),
         )
         tag = {"已完成":"success", "测试完成":"success", "执行中":"running", "待核实":"retrying",

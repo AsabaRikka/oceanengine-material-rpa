@@ -1,42 +1,16 @@
 from tkinter import BOTH, END, LEFT, RIGHT, TOP, BOTTOM, VERTICAL, HORIZONTAL, X, Y
+from src.ui.panels.overview import Overview
 from tkinter import Canvas, Text, Frame, Label, ttk
 from src.ui.themes.ui_theme import FONT_FAMILY, MONO_FONT, PALETTE
 
 import time
 
 
-class Dashboard:
+class Dashboard(Overview):
     def build_dashboard(self, right_col):
         p = self.px
 
-        # ========== 右侧 1：KPI 仪表盘 + 循环倒计时横幅 ==========
-        kpi_row = ttk.Frame(right_col, style="App.TFrame")
-        kpi_row.pack(fill=X, pady=(0, p(10)))
-        for idx, (label_text, var, fg_color) in enumerate([
-            ("总账户数", self.kpi_total_var, PALETTE["text"]),
-            ("成功 / 完成", self.kpi_success_var, PALETTE["success"]),
-            ("已跳过", self.kpi_skip_var, PALETTE["text_muted"]),
-            ("执行失败", self.kpi_fail_var, PALETTE["danger"]),
-        ]):
-            card_border = Frame(kpi_row, bg=PALETTE["border"], bd=0)
-            card_border.pack(side=LEFT, fill=X, expand=True, padx=(0 if idx == 0 else p(8), 0))
-            card_inner = Frame(card_border, bg=PALETTE["surface"], padx=p(14), pady=p(10))
-            card_inner.pack(fill=BOTH, expand=True, padx=1, pady=1)
-            Label(
-                card_inner,
-                text=label_text,
-                bg=PALETTE["surface"],
-                fg=PALETTE["text_subtle"],
-                font=(FONT_FAMILY, 8),
-            ).pack(anchor="w")
-            Label(
-                card_inner,
-                textvariable=var,
-                bg=PALETTE["surface"],
-                fg=fg_color,
-                font=(FONT_FAMILY, 16, "bold"),
-            ).pack(anchor="w", pady=(p(2), 0))
-
+        self.build_metrics(right_col)
         self.banner_border = Frame(right_col, bg=PALETTE["border"], bd=0)
         self.banner_border.pack(fill=X, pady=(0, p(10)))
         self.banner_body = Frame(self.banner_border, bg=PALETTE["surface"], padx=p(14), pady=p(10))
@@ -90,10 +64,10 @@ class Dashboard:
 
         prog_toolbar = ttk.Frame(prog_body, style="Card.TFrame")
         prog_toolbar.pack(fill=X, pady=(0, p(8)))
-        ttk.Label(prog_toolbar, text="执行监控", style="CardTitle.TLabel").pack(side=LEFT)
+        ttk.Label(prog_toolbar, text="执行明细", style="CardTitle.TLabel").pack(side=LEFT)
         self.export_failed_button = ttk.Button(
             prog_toolbar,
-            text="导出跳过/失败账号",
+            text="导出异常账户",
             style="Small.TButton",
             command=self.export_failed_or_skipped,
             state="disabled",
@@ -101,7 +75,7 @@ class Dashboard:
         self.export_failed_button.pack(side=RIGHT)
         self.retry_failed_button = ttk.Button(
             prog_toolbar,
-            text="一键重试跳过/失败账号",
+            text="重试失败和跳过",
             style="Small.TButton",
             command=self.retry_failed_or_skipped,
             state="disabled",
@@ -111,15 +85,19 @@ class Dashboard:
         monitor_tabs = ttk.Notebook(prog_body)
         monitor_tabs.pack(fill=BOTH, expand=True)
 
+        self.monitor = monitor_tabs
+        plan = ttk.Frame(monitor_tabs, style="Card.TFrame", padding=(0,p(6),0,0))
+        monitor_tabs.add(plan,text="批次计划")
+        self.build_preview(plan)
         table_tab = ttk.Frame(monitor_tabs, style="Card.TFrame", padding=(0, p(6), 0, 0))
-        monitor_tabs.add(table_tab, text="详细进度表")
-        columns = ("seq", "account", "status", "step", "elapsed", "total_elapsed", "note")
+        monitor_tabs.add(table_tab, text="账户进度")
+        columns = ("seq", "account", "status", "step", "elapsed", "total_elapsed", "note", "batch")
         horizontal = ttk.Scrollbar(table_tab, orient=HORIZONTAL)
         horizontal.pack(side=BOTTOM,fill=X)
         tree_scroll_y = ttk.Scrollbar(table_tab, orient=VERTICAL)
         self.tree = ttk.Treeview(
             table_tab,
-            columns=columns,
+            columns=columns, displaycolumns=("seq","batch","account","status","step","elapsed","total_elapsed","note"),
             show="headings",
             height=8,
             style="Modern.Treeview",
@@ -129,13 +107,14 @@ class Dashboard:
         self.tree.config(xscrollcommand=horizontal.set)
         tree_scroll_y.config(command=self.tree.yview)
         for key, text, width, anchor in [
-            ("seq", "序号", p(44), "center"),
+            ("seq", "序号", p(40), "center"),
+            ("batch","所属批次",p(88),"w"),
             ("account", "账户 ID", p(145), "w"),
             ("status", "状态", p(70), "center"),
             ("step", "当前步骤", p(128), "w"),
             ("elapsed", "本步耗时", p(76), "center"),
             ("total_elapsed", "全步骤耗时", p(88), "center"),
-            ("note", "备注 / 详情", p(210), "w"),
+            ("note", "备注 / 详情", p(143), "w"),
         ]:
             self.tree.heading(key, text=text)
             self.tree.column(key, width=width, anchor=anchor, minwidth=width if key != "note" else p(135))
@@ -149,6 +128,7 @@ class Dashboard:
         tree_scroll_y.pack(side=RIGHT, fill=Y)
         self.tree.bind("<Double-1>", self.show_details)
         self.tree.pack(side=LEFT, fill=BOTH, expand=True)
+
 
         queue_tab = ttk.Frame(monitor_tabs, style="Card.TFrame", padding=(0, p(6), 0, 0))
         monitor_tabs.add(queue_tab, text="队列概览")
@@ -179,10 +159,11 @@ class Dashboard:
 
         log_card, log_body = self._make_card(v_paned, padding=10)
         v_paned.add(log_card, weight=2)
+        v_paned.bind("<Map>",lambda _: v_paned.after_idle(lambda: v_paned.sashpos(0,int(v_paned.winfo_height()*.68))))
 
         log_header = ttk.Frame(log_body, style="Card.TFrame")
         log_header.pack(fill=X, pady=(0, p(6)))
-        ttk.Label(log_header, text="实时运行日志", style="CardTitle.TLabel").pack(side=LEFT)
+        ttk.Label(log_header, text="运行日志", style="CardTitle.TLabel").pack(side=LEFT)
         ttk.Button(log_header, text="清空日志", style="Small.TButton", command=self.clear_log).pack(side=RIGHT)
         ttk.Button(log_header,text="诊断包",style="Small.TButton",command=self.bundle).pack(side=RIGHT)
         ttk.Button(log_header, text="导出报错日志", style="Small.TButton", command=self.export_log).pack(
@@ -194,7 +175,7 @@ class Dashboard:
         log_scroll = ttk.Scrollbar(log_wrap, orient=VERTICAL)
         self.log_text = Text(
             log_wrap,
-            height=7,
+            height=4,
             width=56,
             font=(MONO_FONT, 9),
             bg=PALETTE["log_bg"],
@@ -214,6 +195,9 @@ class Dashboard:
         self.log_text.tag_configure("warn", foreground="#fbbf24")
         self.log_text.tag_configure("error", foreground="#f87171")
         self.log_text.tag_configure("accent", foreground="#60a5fa")
+        self.log_text.insert(END,"  系统就绪    ","accent")
+        self.log_text.insert(END,"默认仅预览，启动后在这里查看执行记录。\n","info")
+
     def _set_banner_style(self, kind="idle"):
         if kind == "running":
             bg, border, title_fg = PALETTE["success_bg"], "#a7f3d0", "#065f46"
@@ -225,6 +209,7 @@ class Dashboard:
             bg, border, title_fg = PALETTE["surface"], PALETTE["border"], PALETTE["text"]
             badge_bg, badge_fg, badge_text = "#f1f5f9", PALETTE["text_muted"], "● 待机中"
 
+        bg = "#ffffff"
         self.banner_border.config(bg=border)
         self.banner_body.config(bg=bg)
         for widget in (self.banner_title_label, self.banner_progress_label, self.banner_detail_label):

@@ -64,6 +64,7 @@ from pathlib import Path
 from unittest.mock import patch, Mock
 from tempfile import TemporaryDirectory
 from src.ui.app import App
+from tests.ui_case import isolated_app
 from tkinter import Tk
 
 
@@ -72,7 +73,7 @@ class DesktopScheduleTests(unittest.TestCase):
         self.root = Tk()
         self.root.withdraw()
         self.addCleanup(self.root.destroy)
-        self.ui = App(self.root)
+        self.ui = isolated_app(self, self.root)
         self.ui.dispatch = Mock()
         self.ui.ids_text.insert("1.0", "123 456 789")
         self.ui.repeat_boost.set(True)

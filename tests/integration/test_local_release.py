@@ -15,6 +15,7 @@ from src.services.account_import import parse_file
 from src.features.boost.boost_flow import PendingSubmission
 from src.features.boost.boost_result import TaskKey
 from src.ui.app import App
+from tests.ui_case import isolated_app
 from tkinter import Tk
 from src.core.runner import OceanEngineRPA
 from scripts.package_local import normalize
@@ -156,7 +157,7 @@ class WindowTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         root=Tk()
         root.withdraw()
-        self.ui=App(root)
+        self.ui=isolated_app(self, root)
         self.ui.local=Path(self.temp.name)
         self.ui.diag=Diagnostics(self.ui.local,"test")
         self.ui.dispatch=Mock()

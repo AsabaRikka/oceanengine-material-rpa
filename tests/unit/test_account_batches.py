@@ -9,6 +9,7 @@ from src.models.batch import Batch, retry_groups, validate
 from src.ui.controllers.account_batches import BatchRun
 from src.services.diagnostics import Diagnostics
 from src.ui.app import App
+from tests.ui_case import isolated_app
 from tkinter import Tk
 
 A = Batch("一","101 102，101","3000","24","","今天",False,True,False)
@@ -40,7 +41,7 @@ class QueueTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root=Tk()
         root.withdraw()
-        ui=self.ui=App(root)
+        ui=self.ui=isolated_app(self, root)
         ui.local=Path(temp.name)
         ui.diag=Diagnostics(ui.local,"test")
         ui.dispatch=Mock()

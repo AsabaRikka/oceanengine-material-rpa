@@ -206,4 +206,33 @@ def configure_styles(root, scale=None):
         arrowsize=px(14, s),
         width=px(14, s),
     )
+    # Flat notebook tabs and command bar, with no native bevels.
+    style.layout("TNotebook",[("Notebook.client",{"sticky":"nswe","border":0})])
+    style.configure("TNotebook",borderwidth=0,lightcolor="white",darkcolor="white",bordercolor="white")
+    style.layout("TNotebook.Tab", [("Notebook.padding",{"sticky":"nswe","children":[
+        ("Notebook.label",{"sticky":"nswe"})]})])
+    style.map("TNotebook.Tab",expand=[("selected",(0,0,0,0))])
+    style.map("TCombobox",fieldbackground=[("disabled","#f1f5fa"),("readonly","white")])
+    style.configure("TNotebook.Tab",padding=(px(11,s),px(7,s)),font=(FONT_FAMILY,9,"bold"))
+    style.map("TNotebook.Tab",background=[("selected","#e8f0ff"),("active","#f0f5fb")],
+              foreground=[("selected","#165bd8"),("active","#183251")])
+    for name,bg,fg in [("Tab","#f2f5fa","#435775"),("Active","#1859d9","#ffffff"),
+                       ("Link","#ffffff","#1859d9"),("Small","#f2f5fa","#375171"),
+                       ("Secondary","#f2f5fa","#375171"),("AccentOutline","#eaf1ff","#1859d9")]:
+        key=name+".TButton"
+        style.configure(key,background=bg,foreground=fg,borderwidth=0,relief="flat",width=-1,
+            font=(FONT_FAMILY,9),padding=(px(8,s),px(5,s)),focusthickness=0)
+        style.map(key,background=[("disabled","#f7f9fc"),("active","#164cc1" if name=="Active" else "#dde9fc")],
+                  foreground=[("disabled","#8796ac"),("active","#ffffff" if name=="Active" else "#17489c")])
+    style.map("Danger.TButton",background=[("disabled","#f5f7fa"),("active","#b91c1c")],
+              foreground=[("disabled","#8796ac")])
+    style.configure("Modern.Treeview",borderwidth=0,rowheight=px(34,s),bordercolor="white",
+                    lightcolor="white",darkcolor="white")
+    style.configure("Modern.Horizontal.TProgressbar", lightcolor=PALETTE["primary"],
+                    darkcolor=PALETTE["primary"],bordercolor="#e2e8f0")
+    style.configure("Modern.Treeview.Heading",background="#f3f6fb",relief="flat",borderwidth=0)
+    style.configure("Modern.Horizontal.TProgressbar",thickness=px(4,s))
+    for direction in ("Vertical","Horizontal"):
+        style.configure(direction+".TScrollbar",arrowsize=px(10,s),borderwidth=0,
+                        background="#d5deec",troughcolor="#f7f9fc",relief="flat")
     return style

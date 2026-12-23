@@ -9,6 +9,7 @@ from playwright.sync_api import sync_playwright
 from src.features.boost.boost_flow import BoostFlow
 from src.features.boost.boost_result import ClickedOnly, TaskKey, PendingSubmission, SubmissionReview, match_task, confirm_submission
 from src.ui.app import App
+from tests.ui_case import isolated_app
 from src.core.runner import OceanEngineRPA
 from tkinter import Tk
 
@@ -92,7 +93,7 @@ class HistoryTests(unittest.TestCase):
     def test_checkbox_default_and_dispatch(self):
         root = Tk()
         self.addCleanup(root.destroy)
-        ui = App(root)
+        ui = isolated_app(self, root)
         root.update()
         def children(node):
             for child in node.winfo_children():
@@ -115,6 +116,7 @@ class HistoryTests(unittest.TestCase):
                 args = ui.parallel_task_args("material", args[2])
             self.assertIs(args[-1], enabled)
             ui.worker = None
+            ui.end_session()  # 模拟线程不发 finished，需要解锁下一次编辑
 
     def test_conflicting_records(self):
         for change in ({"创建时间": "2020-01-01 00:00:00"}, {"调控素材": "共1个素材"},
@@ -147,7 +149,7 @@ class HistoryTests(unittest.TestCase):
         root = Tk()
         self.addCleanup(root.destroy)
         root.withdraw()
-        ui = App(root)
+        ui = isolated_app(self, root)
         ui.account_ids = ["123", "456"]
         ui.update_status({"account_id": "123", "status": "待核实", "seq": 1})
         ui.update_status({"account_id": "456", "status": "已完成", "seq": 2})
@@ -180,7 +182,7 @@ class HistoryTests(unittest.TestCase):
         root = Tk()
         self.addCleanup(root.destroy)
         root.withdraw()
-        ui = App(root)
+        ui = isolated_app(self, root)
         ui.account_ids = ["1", "2"]
 
         def send(account, status, at):

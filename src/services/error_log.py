@@ -17,7 +17,7 @@ def redact(text):
 
 def save_log(path, version, rows, messages):
     lines = [f"巨量引擎素材起量 RPA {version}  {datetime.now():%Y-%m-%d %H:%M:%S}",
-             "序号\t账户尾号\t状态\t步骤\t本步耗时\t全步骤耗时\t备注"]
+             "序号\t账户尾号\t状态\t步骤\t本步耗时\t全步骤耗时\t备注\t所属批次"]
     lines.extend("\t".join(map(str, row)) for row in rows)
     lines.extend(["", "执行日志", messages])
     Path(path).write_text(redact("\n".join(lines)), encoding="utf-8-sig")

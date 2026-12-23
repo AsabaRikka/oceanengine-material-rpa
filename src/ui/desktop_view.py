@@ -27,7 +27,7 @@ class DesktopView(TaskPanel, Dashboard, ConsoleTools):
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         win_w = min(self.px(1380), int(sw * 0.90))
-        win_h = min(self.px(920), int(sh * 0.86))
+        win_h = min(self.px(900), int(sh * 0.90))
         pos_x = max(0, (sw - win_w) // 2)
         pos_y = max(0, (sh - win_h) // 2)
         self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
@@ -72,7 +72,7 @@ class DesktopView(TaskPanel, Dashboard, ConsoleTools):
         )
 
         self.build_ui()
-        self.sync_schedule_controls()
+        self.editor.initialize()
         self.exiting = False
         self.exit_prompt = False
         self.tray = None
@@ -97,9 +97,11 @@ class DesktopView(TaskPanel, Dashboard, ConsoleTools):
 
         header_left = Frame(header, bg=PALETTE["surface"])
         header_left.pack(side=LEFT, padx=(p(16), p(12)), pady=p(10))
+        if self._window_icon:
+            Label(header_left,image=self._window_icon,bg="white").pack(side=LEFT,padx=(0,p(9)))
         Label(
             header_left,
-            text="巨量引擎素材起量 RPA",
+            text="巨量引擎  /  素材起量",
             bg=PALETTE["surface"],
             fg=PALETTE["text"],
             font=(FONT_FAMILY, 13, "bold"),
@@ -137,14 +139,14 @@ class DesktopView(TaskPanel, Dashboard, ConsoleTools):
         self.global_stop.pack(side=LEFT, padx=p(6))
         self.tray_button = ttk.Button(
             header_right,
-            text="最小化到托盘",
+            text="后台运行",
             style="AccentOutline.TButton",
             command=lambda: self.minimize_to_tray(show_tip=True),
         )
         self.tray_button.pack(side=LEFT, padx=(0, p(8)))
         ttk.Button(
             header_right,
-            text="退出程序",
+            text="退出",
             style="Secondary.TButton",
             command=self.exit_app,
         ).pack(side=LEFT)
@@ -267,13 +269,16 @@ class DesktopView(TaskPanel, Dashboard, ConsoleTools):
                 rpa.abort()
         if self.tray:
             self.tray.stop()
+        if not self.is_running and not self.is_loop_waiting:
+            self.editor.capture()
+        self.editor.flush()
         self.exiting = True
         self.root.destroy()
 
     # ==================== 交互辅助 ====================
     def on_accounts_modified(self, _event=None):
         count = len(self.parse_account_ids(self.ids_text.get("1.0", END)))
-        self.account_count_text.set(f"已识别 {count} 个账户")
+        self.account_count_text.set(f"{count} 个账户")
 
     def import_accounts_from_file(self):
         path = filedialog.askopenfilename(

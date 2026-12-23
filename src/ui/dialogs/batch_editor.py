@@ -1,197 +1,240 @@
-"""分批起量编辑器。队列草稿仅在当前程序中保留。"""
+"""主窗口批次标签。编辑中的批次复用左侧表单，执行前冻结整组。"""
 from dataclasses import replace
-from tkinter import Toplevel, StringVar, BooleanVar, ttk, filedialog, messagebox
-from tkinter.scrolledtext import ScrolledText
+from tkinter import Menu, StringVar, messagebox, simpledialog, ttk
 
 from src.models.batch import Batch
+from src.services import batch_store
 from src.ui.controllers.account_batches import BatchRun
-from src.ui.dialogs.account_import import load_accounts
-from src.models.task import RANGES
 
 
 class BatchEditor:
-    def __init__(self, ui, groups=None):
+    def __init__(self, ui, parent):
         self.ui = ui
-        self.retry = groups is not None
-        self.groups = list(groups or ui.batch_draft or [
-            Batch("批次 1", ui.ids_text.get("1.0","end-1c"), ui.budget.get(), ui.duration.get(),
-                  "", ui.spend_range.get(), ui.all_videos.get(), ui.enable_boost_strength.get(),
-                  ui.verify_history.get())])
-        w = self.window = Toplevel(ui.root)
-        w.title("分批起量 · 按列表顺序执行一次")
-        w.transient(ui.root)
-        w.protocol("WM_DELETE_WINDOW",self.close)
-        p = ui.px
-        body = ttk.Frame(w,style="Card.TFrame",padding=p(14))
-        body.pack(fill="both",expand=True)
-        foot = ttk.Frame(body,style="Card.TFrame")
-        foot.pack(side="bottom",fill="x",pady=(p(14),0))
-        left = ttk.Frame(body,style="Card.TFrame")
-        left.pack(side="left",fill="both",expand=True,padx=(0,p(16)))
-        right = ttk.Frame(body,style="Card.TFrame")
-        right.pack(side="right",fill="both",expand=True)
-        right.columnconfigure(1,weight=1)
-        right.rowconfigure(2,weight=1)
-        self.summary = StringVar()
-        ttk.Label(left,textvariable=self.summary,style="CardTitle.TLabel").pack(anchor="w",pady=(0,p(9)))
-        bar = ttk.Frame(left,style="Card.TFrame")
-        bar.pack(side="bottom",fill="x",pady=(p(8),0))
-        for text,action in [("+ 新增",self.add),("上移",lambda:self.move(-1)),
-                            ("下移",lambda:self.move(1)),("移除",self.remove)]:
-            ttk.Button(bar,text=text,command=action,width=5,style="Small.TButton").pack(side="left",padx=(0,p(4)))
-        cols = ("name","count","budget","hours","start")
-        table = self.table = ttk.Treeview(left,columns=cols,show="headings",selectmode="browse",height=9,style="Modern.Treeview")
-        for key,title,width in zip(cols,("批次","账户","预算/元","小时","开始"),(100,48,76,46,102)):
-            table.heading(key,text=title)
-            table.column(key,width=p(width),minwidth=p(36),anchor="center")
-        scroll = ttk.Scrollbar(left,command=table.yview)
-        scroll.pack(side="right",fill="y")
-        table.config(yscrollcommand=scroll.set)
-        table.pack(fill="both",expand=True)
-        table.bind("<<TreeviewSelect>>",self.select)
-        self.fields = {}
-        for row,(key,label) in enumerate([("name","批次名称"),("budget","每任务预算（元）"),
-                                        ("duration","调控时长（小时）"),("start","最早开始时间")]):
-            r = row+2 if row else 0
-            ttk.Label(right,text=label,style="CardText.TLabel").grid(row=r,column=0,sticky="w",pady=p(4))
-            var = self.fields[key] = StringVar()
-            ttk.Entry(right,textvariable=var,width=23).grid(row=r,column=1,sticky="ew",padx=(p(8),0))
-        ttk.Label(right,text="账户 ID",style="CardText.TLabel").grid(row=1,column=0,sticky="w")
-        files=ttk.Frame(right,style="Card.TFrame")
-        files.grid(row=1,column=1,sticky="e",pady=p(5))
-        ttk.Button(files,text="取主界面",command=self.from_main,style="Small.TButton").pack(side="left")
-        ttk.Button(files,text="导入文件",command=self.load,style="Small.TButton").pack(side="left")
-        self.ids=ScrolledText(right,height=5,width=33,relief="solid",borderwidth=1)
-        self.ids.grid(row=2,columnspan=2,sticky="nsew",pady=(0,p(6)))
-        ttk.Label(right,text="留空顺延，或填 HH:MM、YYYY-MM-DD HH:MM",
-                  style="CardMuted.TLabel").grid(row=6,columnspan=2,sticky="w")
-        ttk.Label(right,text="消耗范围",style="CardText.TLabel").grid(row=7,column=0,sticky="w")
-        self.fields["spend_range"]=StringVar()
-        self.range=ttk.Combobox(right,textvariable=self.fields["spend_range"],state="readonly",values=RANGES,width=20)
-        self.range.grid(row=7,column=1,pady=p(6),sticky="ew",padx=(p(8),0))
-        for r,(key,text) in enumerate([("all_videos","项目全素材起量（每任务最多 100 条）"),
-                ("enable_boost_strength","提高起量力度 / 放量探索"),("verify_history","提交后核对后台记录")],8):
-            var=self.fields[key]=BooleanVar()
-            ttk.Checkbutton(right,text=text,variable=var,style="Card.TCheckbutton").grid(
-                row=r,columnspan=2,sticky="w",pady=p(2))
-        ttk.Label(foot,text="按顺序各跑一次，前批未结束则顺延。共用并发、关页和保护设置，每批单独计算每轮限额。",
-                  style="CardMuted.TLabel").pack(anchor="w",pady=(0,p(8)))
-        self.submit=BooleanVar(value=False)
-        ttk.Checkbutton(foot,text="允许本次队列真实提交",variable=self.submit,style="Card.TCheckbutton").pack(side="left")
-        ttk.Button(foot,text="开始分批起量",style="Primary.TButton",command=self.start).pack(side="right")
-        ttk.Button(foot,text="关闭" if self.retry else "保留草稿并关闭",style="Small.TButton",
-                   command=self.close).pack(side="right",padx=p(8))
-        self.loading=False
-        for var in self.fields.values():
-            var.trace_add("write",self.change)
-        self.ids.bind("<<Modified>>",self.change)
-        self.show(0)
-        w.update_idletasks()
-        x=max(0,ui.root.winfo_rootx()+(ui.root.winfo_width()-w.winfo_reqwidth())//2)
-        y=max(0,ui.root.winfo_rooty()+(ui.root.winfo_height()-w.winfo_reqheight())//2)
-        w.geometry(f"+{x}+{y}")
-        w.grab_set()
+        self.ids, self.submit = ui.ids_text, ui.allow_submit
+        self.fields = {k:getattr(ui, k) for k in ("budget", "duration", "spend_range", "all_videos",
+                                                  "enable_boost_strength", "verify_history")}
+        self.fields.update(name=StringVar(value="批次 1"), start=StringVar())
+        self.index, self.timer, self.dirty, self.loading = 0, None, False, True
+        self.blocked = False
+        self.note = StringVar(value="本机自动保存")
+        self.bar = ttk.Frame(parent, style="Card.TFrame")
+        self.bar.pack(fill="x", pady=(0, ui.px(6)))
+        self.tabs = ttk.Frame(self.bar, style="Card.TFrame")
+        self.tabs.pack(side="left", fill="x", expand=True)
+        for text, cmd in (("管理 ▾", self.menu), ("＋ 新增", self.add)):
+            ttk.Button(self.bar, text=text, style="Link.TButton", command=cmd).pack(side="right")
+        self.groups = [self.read()]
+        self.buttons = []
 
-    def capture(self):
-        self.groups[self.index]=Batch(raw=self.ids.get("1.0","end-1c"),**{
-            k:v.get().strip() if isinstance(v,StringVar) else v.get() for k,v in self.fields.items()})
+    def initialize(self):
+        try:
+            self.groups = batch_store.load(self.ui.local / "batches.json") or self.groups
+        except (OSError, ValueError) as exc:
+            self.blocked = True
+            self.note.set("读取异常 · 已保护原文件")
+            self.ui.append_log(f"批次草稿读取失败，未覆盖原文件 {exc}")
+        self.load(0)
+        for variable in self.fields.values():
+            variable.trace_add("write", self.changed)
+        self.ids.bind("<<Modified>>", self.modified)
+        self.ids.edit_modified(False)
+        self.submit.trace_add("write", self.caption)
+        self.ui.task_tabs.bind("<<NotebookTabChanged>>", self.caption)
+        for variable in (self.ui.interval_minutes,self.ui.schedule_times_text,self.ui.auto_retry_count):
+            variable.trace_add("write",self.caption)
+        self.caption()
 
-    def change(self,*args):
-        if self.loading or not hasattr(self,"index"):
-            return
+    def modified(self, event):
         if self.ids.edit_modified():
             self.ids.edit_modified(False)
+            self.ui.on_accounts_modified()
+            self.changed()
+
+    def caption(self, *_):
+        u = self.ui
+        if u.is_running or u.is_loop_waiting:
+            return
+        u.sync_schedule_controls()
+        n = len(self.groups)
+        if n > 1:
+            label = "启动循环" if u.repeat_boost.get() else "开始起量"
+            u.start_button.config(text=f"{label}  ·  全部 {n} 批")
+        self.ui.scope.set("真实提交" if self.submit.get() else "仅预览 · 不提交")
+        u.mode_badge.config(foreground="#c43241" if self.submit.get() else "#42608a")
+        self.ui.batch_hint.set("只处理当前标签中的账户" if u.task_tabs.index("current") else
+                               "点击 ＋ 新增批次，按标签顺序一起执行" if n == 1 else
+                               f"共 {n} 批，按从左到右的顺序执行")
+
+    def read(self):
+        return Batch(raw=self.ids.get("1.0","end-1c").strip(), **{
+            k:v.get().strip() if isinstance(v, StringVar) else v.get() for k,v in self.fields.items()})
+
+    def capture(self):
+        if not self.loading:
+            current = self.read()
+            if self.groups[self.index] != current:
+                self.dirty = True
+            self.groups[self.index] = current
+
+    def changed(self, *_):
+        if self.loading or self.ui.is_running or self.ui.is_loop_waiting:
+            return
         self.capture()
-        self.draw(self.index)
-        self.range.config(state="disabled" if self.groups[self.index].all_videos else "readonly")
+        self.dirty = True
+        self.paint()
+        if not self.blocked:
+            self.note.set("保存中")
+            if self.timer:
+                self.ui.root.after_cancel(self.timer)
+            self.timer = self.ui.root.after(650, self.flush)
 
-    def draw(self,i):
-        g=self.groups[i]
-        values=(g.name,len(g.accounts()),g.budget,g.duration,g.start or "顺序执行")
-        if self.table.exists(str(i)):
-            self.table.item(str(i),values=values)
+    def flush(self):
+        if self.timer:
+            self.ui.root.after_cancel(self.timer)
+            self.timer = None
+        if not self.dirty or self.blocked:
+            return
+        try:
+            batch_store.save(self.ui.local / "batches.json", self.groups)
+        except OSError as exc:
+            self.note.set("保存失败 · 请检查日志")
+            self.ui.append_log(f"批次保存失败 {exc}")
         else:
-            self.table.insert("","end",iid=str(i),values=values)
-        self.summary.set(f"执行顺序   {len(self.groups)} 批 · {sum(len(b.accounts()) for b in self.groups)} 户")
+            self.dirty = False
+            self.note.set("已保存到本机")
 
-    def show(self,i):
-        self.loading=True
-        self.index=i
-        g=self.groups[i]
+    def load(self, index):
+        self.loading, self.index = True, index
+        g = self.groups[index]
         for k,v in self.fields.items():
             v.set(getattr(g,k))
         self.ids.delete("1.0","end")
         self.ids.insert("1.0",g.raw)
         self.ids.edit_modified(False)
-        self.range.config(state="disabled" if g.all_videos else "readonly")
-        for j in range(len(self.groups)):
-            self.draw(j)
-        self.table.selection_set(str(i))
-        self.table.see(str(i))
-        self.loading=False
+        self.ui.on_accounts_modified()
+        self.ui.update_video_mode()
+        self.loading = False
+        self.paint()
+        self.caption()
 
-    def select(self,event):
-        selected=self.table.selection()
-        if selected and int(selected[0])!=self.index:
-            self.capture()
-            self.show(int(selected[0]))
+    def paint(self):
+        n = len(self.groups)
+        first = max(0, min(self.index-1, n-3))
+        while len(self.buttons) < min(3,n):
+            b = ttk.Button(self.tabs, width=10)
+            b.pack(side="left", padx=(0,self.ui.px(3)))
+            self.buttons.append(b)
+        while len(self.buttons) > n:
+            self.buttons.pop().destroy()
+        for i,b in enumerate(self.buttons,first):
+            g = self.groups[i]
+            title = g.name if len(g.name)<=5 else g.name[:4]+"…"
+            b.config(text=f"{title} · {len(g.accounts())}", command=lambda j=i:self.switch(j),
+                     style="Active.TButton" if i==self.index else "Tab.TButton")
+        if hasattr(self.ui,"preview_batches"):
+            self.ui.preview_batches(self.groups)
 
-    def add(self):
+    def switch(self, index):
+        if self.ui.is_running or self.ui.is_loop_waiting:
+            return
         self.capture()
-        self.groups.append(replace(self.groups[self.index],name=f"批次 {len(self.groups)+1}",raw="",start=""))
-        self.show(len(self.groups)-1)
+        self.submit.set(False)
+        self.load(index)
+
+    def add(self, copy=False):
+        self.capture()
+        n = len(self.groups)+1
+        while any(g.name==f"批次 {n}" for g in self.groups):
+            n += 1
+        g = self.groups[self.index]
+        self.submit.set(False)
+        self.groups.append(replace(g,name=f"批次 {n}",raw=g.raw if copy else "",start=""))
+        self.load(len(self.groups)-1)
+        self.changed()
+        self.ui.task_tabs.select(0)
         self.ids.focus_set()
+        if copy:
+            self.ids.tag_add("sel","1.0","end-1c")
+            self.ui.batch_hint.set("已复制，请替换账户 ID。跨批重复会阻止启动")
 
-    def move(self,step):
+    def move(self, offset):
         self.capture()
-        dest=self.index+step
-        if 0<=dest<len(self.groups):
-            self.groups.insert(dest,self.groups.pop(self.index))
-            self.show(dest)
+        j = self.index + offset
+        if 0 <= j < len(self.groups):
+            self.groups.insert(j,self.groups.pop(self.index))
+            self.load(j)
+            self.changed()
+
+    def rename(self):
+        value = simpledialog.askstring("重命名批次","批次名称（最多 30 个字）",
+                                       initialvalue=self.fields["name"].get(),parent=self.ui.root)
+        if value is not None:
+            if not 1 <= len(value.strip()) <= 30:
+                return messagebox.showwarning("名称无效","请输入 1 至 30 个字")
+            self.fields["name"].set(value.strip())
 
     def remove(self):
-        if len(self.groups)>1 and messagebox.askyesno("移除批次","从队列移除当前批次？",parent=self.window,default="no"):
+        if len(self.groups)>1 and messagebox.askyesno("移除批次",
+                f"从本机草稿移除「{self.fields['name'].get()}」和该批账户？不影响平台任务。",default="no"):
+            self.submit.set(False)
             self.groups.pop(self.index)
-            self.table.delete(str(len(self.groups)))
-            self.show(min(self.index,len(self.groups)-1))
+            self.load(min(self.index,len(self.groups)-1))
+            self.changed()
 
-    def from_main(self):
-        if self.ids.get("1.0","end-1c").strip() and not messagebox.askyesno(
-                "替换账户","用主界面账户替换本批列表？",parent=self.window,default="no"):
-            return
-        self.ids.delete("1.0","end")
-        self.ids.insert("1.0",self.ui.ids_text.get("1.0","end-1c"))
+    def begin_temporary(self):
+        # 续跑和重试只借用当前表单，不替换自动保存的批次。
+        self.capture()
+        self.flush()
+        self.loading = self.temporary = True
 
-    def load(self):
-        path=filedialog.askopenfilename(parent=self.window,filetypes=[("账户列表","*.txt *.csv *.xlsx")])
-        if path:
-            try:
-                ids=load_accounts(path)
-                if ids:
-                    self.ids.delete("1.0","end")
-                    self.ids.insert("1.0","\n".join(ids))
-            except Exception as exc:
-                messagebox.showerror("导入失败",str(exc),parent=self.window)
+    def restore_if_idle(self):
+        if getattr(self, "temporary", False) and not (self.ui.is_running or self.ui.is_loop_waiting):
+            self.temporary = False
+            self.load(self.index)
+
+    def menu(self):
+        if hasattr(self, "actions_menu"):
+            self.actions_menu.destroy()
+        self.actions_menu = m = Menu(self.bar,tearoff=False)
+        for title,cmd,enabled in [("重命名",self.rename,True),("复制批次",lambda:self.add(True),True),
+                ("向左移",lambda:self.move(-1),self.index>0),
+                ("向右移",lambda:self.move(1),self.index<len(self.groups)-1),
+                ("移除批次",self.remove,len(self.groups)>1)]:
+            m.add_command(label=title,command=cmd,state="normal" if enabled else "disabled")
+        m.add_separator()
+        for i,g in enumerate(self.groups):
+            m.add_command(label=f"{i+1}   {g.name}    {len(g.accounts())} 户",command=lambda j=i:self.switch(j))
+        try:
+            m.tk_popup(self.bar.winfo_pointerx(),self.bar.winfo_pointery())
+        finally:
+            m.grab_release()
 
     def close(self):
         self.capture()
-        if not self.retry:
-            self.ui.batch_draft=list(self.groups)
-        self.window.destroy()
+        self.flush()
+        self.submit.set(False)
 
-    def start(self):
+    def start(self, retry=None):
+        u = self.ui
+        if u.is_running or u.is_loop_waiting or (u.worker and u.worker.is_alive()):
+            return
         self.capture()
+        self.flush()
+        groups = retry or self.groups
         try:
-            run=BatchRun(self.ui,self.groups,self.submit.get())
+            plan = None if retry else u.build_schedule_config()
+            run = BatchRun(u,groups,self.submit.get(),plan)
         except ValueError as exc:
-            return messagebox.showwarning("请检查批次",str(exc),parent=self.window)
-        if run.submit:
-            details="\n".join(g.describe() for g in self.groups[:10])
-            if len(self.groups)>10:
-                details+=f"\n另有 {len(self.groups)-10} 批，请核对左侧列表。"
-            if not messagebox.askyesno("确认真实提交",f"将真实执行 {len(self.groups)} 批，共 {len(run.labels)} 户。\n"
-                 f"{details}\n全量模式每个任务独立计预算，日预算按天计算。确定执行全部批次？",
-                 parent=self.window,default="no"):
+            return messagebox.showwarning("请检查批次",str(exc))
+        if run.submit or retry:
+            details="\n".join(g.describe() for g in groups[:10])
+            if len(groups)>10:
+                details += f"\n另有 {len(groups)-10} 批"
+            schedule = plan.describe() if plan else "仅重试一次，不循环"
+            if plan and plan.repeat_enabled:
+                schedule += "，每轮都会重新创建任务" if run.submit else "，每轮均为预览"
+            if not messagebox.askyesno("确认真实提交" if run.submit else "重试预览",
+                    f"{len(groups)} 批，共 {len(run.labels)} 户 · {schedule}\n{details}\n"
+                    "全素材每 100 条视频拆一个任务，每任务独立使用预算。是否继续？",default="no"):
                 return
-        self.close()
         run.begin()

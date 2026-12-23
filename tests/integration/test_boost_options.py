@@ -11,6 +11,7 @@ from playwright.sync_api import sync_playwright
 from src.features.boost.boost_dates import bounds, RANGES
 from src.features.boost.boost_result import PendingSubmission
 from src.ui.app import App
+from tests.ui_case import isolated_app
 from src.core.runner import OceanEngineRPA
 from src.models.task import SkipAccount
 from tkinter import Tk
@@ -88,7 +89,7 @@ class OptionTests(unittest.TestCase):
                 root.after_cancel(callback)
 
         self.addCleanup(cancel_callbacks)
-        ui = App(root)
+        ui = isolated_app(self, root)
         root.update()
         self.assertTrue(ui.auto_close.get())
         self.assertEqual(ui.spend_range.get(), "今天")

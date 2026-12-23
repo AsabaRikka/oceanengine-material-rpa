@@ -27,6 +27,7 @@ class ResultActions:
             from src.models.batch import retry_groups
             self.open_batches(retry_groups(self.last_groups, retry_accounts))
             return
+        self.editor.begin_temporary()
         if hasattr(self, "last_settings"):
             self.apply_settings(self.last_settings)
         self.ids_text.delete("1.0", END)
@@ -37,6 +38,7 @@ class ResultActions:
             self.start(task_type=self.last_task_type, manual_retry=True)
         finally:
             self.scan_only = False
+            self.editor.restore_if_idle()
             from src.ui.console_tools import DANGEROUS
             for flag in DANGEROUS:
                 getattr(self,flag).set(False)

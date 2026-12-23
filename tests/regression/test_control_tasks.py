@@ -3,6 +3,7 @@ from unittest.mock import patch
 from playwright.sync_api import sync_playwright
 from src.features.control.control_tasks import ControlTasks, MODES, PendingSubmission, targets
 from src.ui.app import App
+from tests.ui_case import isolated_app
 from tkinter import Tk
 
 
@@ -119,7 +120,7 @@ class DispatchTests(unittest.TestCase):
     def test_cancel_and_reset(self):
         root = Tk()
         self.addCleanup(root.destroy)
-        ui = App(root)
+        ui = isolated_app(self, root)
         for callback in root.tk.call("after", "info"):
             root.after_cancel(callback)
         ui.ids_text.insert("1.0","123")

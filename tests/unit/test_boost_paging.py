@@ -5,6 +5,7 @@ from playwright.sync_api import sync_playwright
 
 from src.features.boost.boost_flow import BoostFlow
 from src.ui.app import App
+from tests.ui_case import isolated_app
 from tkinter import Tk
 
 
@@ -13,7 +14,7 @@ class AccountQueueTests(unittest.TestCase):
         root = Tk()
         root.withdraw()
         self.addCleanup(root.destroy)
-        ui = App(root)
+        ui = isolated_app(self, root)
         ui.account_ids = [str(i) for i in range(200)]
         for i in range(1000):
             ui.ui_queue.put(("status", dict(account_id=str(i % 200), seq=i % 200 + 1,
@@ -43,7 +44,7 @@ class AccountQueueTests(unittest.TestCase):
         root = Tk()
         self.addCleanup(root.destroy)
         root.withdraw()
-        ui = App(root)
+        ui = isolated_app(self, root)
         ui.ids_text.insert("1.0", "123\n123")
         with patch("threading.Thread") as thread:
             ui.start_material()

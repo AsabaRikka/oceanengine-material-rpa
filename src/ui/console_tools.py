@@ -182,6 +182,7 @@ class ConsoleTools:
             if not ids:
                 return messagebox.showinfo("执行历史","无剩余账户",parent=w)
             w.destroy()
+            self.editor.begin_temporary()
             self.apply_settings({k:v for k,v in d["settings"].items() if k not in DANGEROUS})
             self.ids_text.delete("1.0","end")
             self.ids_text.insert("1.0","\n".join(ids))
@@ -192,6 +193,7 @@ class ConsoleTools:
                 self.start("material",manual_retry=True)
             finally:
                 self.resume_path=None
+                self.editor.restore_if_idle()
                 self.allow_submit.set(False)
         view.bind("<Double-1>",lambda e:use("detail"))
         for label,action in (("查看明细","detail"),("重扫剩余并续跑","resume"),("放弃续跑","abandon")):
@@ -223,4 +225,8 @@ class ConsoleTools:
         eta=self.format_elapsed(rate*(len(self.account_ids)-finished)) if rate else "—"
         avg=f"{rate:.1f}s" if rate else "—"
         tag = "已处理" if self.session.mode=="提交" else "预计"
+        if self.batch_run and self.batch_run.round_started:
+            done = sum(self.status_by_account.get(a) not in ("等待中","执行中") for a in self.round_ids)
+            elapsed = self.format_elapsed(now-self.batch_run.round_started)
+            tag = f"本批 {done}/{len(self.round_ids)}    本轮 {elapsed}    {tag}"
         self.metrics_var.set(f"{tag} {count} 批 · {videos} 条 · {budget} 元    平均每户 {avg}    预计剩余 {eta}")
