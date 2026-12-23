@@ -34,7 +34,7 @@ from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, captu
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
 
 
-APP_VERSION = "V2.7.5"
+APP_VERSION = "V2.8.0"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -1587,15 +1587,18 @@ class OceanEngineRPA:
         return f"{seconds:.1f}秒"
 
 
-class App:
+from desktop_view import DesktopView
+from desktop_schedule import ScheduleView
+
+
+class App(DesktopView, ScheduleView):
     def __init__(self, root):
         self.root = root
-        self.root.title(f"巨量引擎素材起量 RPA {APP_VERSION} · 可选提交核验")
-        self.root.geometry("1280x760")
         self.ui_queue = queue.Queue()
         self.stop_event = threading.Event()
         self.worker = None
         self.current_rpa = None
+        self.current_rpas = []
         self.rows = {}
         self.account_starts = {}
         self.account_ids = []
@@ -1614,139 +1617,51 @@ class App:
         self.task_filter = StringVar(value=MODES[0])
         self.confirm_tasks = BooleanVar(value=False)
         self.enable_boost_strength = BooleanVar(value=True)
+        self.ad_target_state = StringVar(value="暂停")
+        self.allow_ad_toggle = BooleanVar(value=False)
+        self.confirm_delete_materials = BooleanVar(value=False)
+        self.concurrency = StringVar(value="1")
         self.allow_confirm_delete_project = BooleanVar(value=False)
         self.last_task_type = "material"
-        self.progress_text = StringVar(value="账户 0/0，已完成 0/0，成功 0，跳过 0，失败 0")
-        self.build_ui()
+        self.setup_view(APP_VERSION)
         self.root.after(100, self.drain_queue)
-
-    def build_ui(self):
-        outer = ttk.Frame(self.root, padding=12)
-        outer.pack(fill=BOTH, expand=True)
-        ttk.Label(outer, text=f"巨量引擎素材起量 RPA {APP_VERSION} · 可选提交核验", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
-        ttk.Label(
-            outer,
-            text="输入账户 ID 后，工具会逐个打开 aadvid=账户ID，执行素材起量流程，并显示每一步耗时。",
-            foreground="#4b5563",
-        ).pack(anchor="w", pady=(4, 12))
-
-        config = ttk.LabelFrame(outer, text="执行参数", padding=10)
-        config.pack(fill=X)
-
-        queue_area = ttk.Frame(config)
-        queue_area.pack(fill=X)
-        input_frame = ttk.Frame(queue_area)
-        input_frame.pack(side=LEFT, fill=BOTH, expand=True)
-        ttk.Label(input_frame, text="账户 ID 列表（每行一个，也支持逗号/空格分隔）").pack(anchor="w")
-        self.ids_text = Text(input_frame, height=4, font=("Consolas", 10))
-        self.ids_text.pack(fill=X, pady=(6, 10))
-
-        queue_frame = ttk.Frame(queue_area)
-        queue_frame.pack(side=RIGHT, fill=BOTH, padx=(12, 0))
-        ttk.Label(queue_frame, textvariable=self.progress_text).pack(anchor="w")
-        self.queue_list = Text(queue_frame, height=4, width=42, font=("Consolas", 10), wrap="none")
-        self.queue_list.pack(fill=BOTH, pady=(6, 10))
-        self.queue_list.tag_configure("current", background="#2563eb", foreground="#ffffff")
-        self.queue_list.tag_configure("success", foreground="#047857")
-        self.queue_list.tag_configure("skip", foreground="#6b7280")
-        self.queue_list.tag_configure("fail", foreground="#dc2626")
-        self.queue_list.tag_configure("pending", foreground="#111827")
-
-        fields = ttk.Frame(config)
-        fields.pack(fill=X)
-        ttk.Label(fields, text="起量预算/日预算").pack(side=LEFT)
-        ttk.Entry(fields, textvariable=self.budget, width=12).pack(side=LEFT, padx=(8, 18))
-        ttk.Label(fields, text="时长(小时)").pack(side=LEFT)
-        ttk.Entry(fields, textvariable=self.duration, width=12).pack(side=LEFT, padx=(8, 18))
-        ttk.Label(fields, text="ROI 系数").pack(side=LEFT)
-        ttk.Entry(fields, textvariable=self.roi_value, width=12).pack(side=LEFT, padx=(8, 18))
-        ttk.Checkbutton(fields, text="优先使用系统 Chrome（不勾选则使用内置 Chromium）", variable=self.use_system_chrome).pack(side=LEFT)
-
-        submit_options = ttk.Frame(config)
-        submit_options.pack(anchor="w", fill=X, pady=(8, 0))
-        ttk.Checkbutton(
-            submit_options,
-            text="允许点击“确定”提交任务（不勾选时只测试到填表完成）",
-            variable=self.allow_submit,
-        ).pack(side=LEFT)
-        ttk.Checkbutton(
-            submit_options,
-            text="起量提交后核对后台记录（含手动确认）",
-            variable=self.verify_history,
-        ).pack(side=LEFT, padx=(16, 0))
-        ttk.Checkbutton(submit_options, text="全项目视频起量（每任务最多100条）",
-                        variable=self.all_videos, command=self.update_video_mode).pack(side=LEFT, padx=12)
-        options = ttk.Frame(config)
-        options.pack(anchor="w", fill=X, pady=(6, 0))
-        ttk.Label(options, text="消耗范围").pack(side=LEFT)
-        self.range_box = ttk.Combobox(options, state="readonly", width=19, values=RANGES,
-                                      textvariable=self.spend_range)
-        self.range_box.pack(side=LEFT, padx=(8, 16))
-        ttk.Checkbutton(options, text="自动关页（取消仅留每窗口最后一户）", variable=self.auto_close).pack(side=LEFT)
-        ttk.Checkbutton(options, text="开启提高起量力度 / 放量探索（按账户表单）",
-                        variable=self.enable_boost_strength).pack(side=LEFT, padx=16)
-        ttk.Checkbutton(
-            config,
-            text="允许最终确认删除项目（不勾选时只停在删除确认弹窗，不点确定）",
-            variable=self.allow_confirm_delete_project,
-        ).pack(anchor="w", pady=(6, 0))
-        ttk.Label(
-            config,
-            text="如需登录，请在弹出的浏览器中完成。登录后自动返回目标账户，桌面版使用独立的浏览器资料。",
-            foreground="#6b7280",
-        ).pack(anchor="w", pady=(6, 0))
-
-        actions = ttk.Frame(outer)
-        actions.pack(fill=X, pady=12)
-        self.start_button = ttk.Button(actions, text="开始素材起量", command=self.start_material)
-        self.start_button.pack(side=LEFT)
-        self.roi_button = ttk.Button(actions, text="批量修改 ROI 系数", command=self.start_roi)
-        self.roi_button.pack(side=LEFT, padx=8)
-        self.delete_project_button = ttk.Button(actions, text="批量删除项目", command=self.start_delete_projects)
-        self.delete_project_button.pack(side=LEFT, padx=8)
-        self.stop_button = ttk.Button(actions, text="停止", command=self.stop, state="disabled")
-        self.stop_button.pack(side=LEFT, padx=8)
-        self.retry_failed_button = ttk.Button(actions, text="一键重试跳过及失败账号", command=self.retry_failed_or_skipped, state="disabled")
-        self.retry_failed_button.pack(side=LEFT, padx=8)
-        self.export_failed_button = ttk.Button(actions, text="导出跳过及失败账号", command=self.export_failed_or_skipped, state="disabled")
-        self.export_failed_button.pack(side=LEFT, padx=8)
-        ttk.Button(actions, text="清空日志", command=self.clear_log).pack(side=RIGHT)
-        ttk.Button(actions, text="导出报错日志", command=self.export_log).pack(side=RIGHT, padx=4)
-
-        task_actions = ttk.Frame(outer)
-        task_actions.pack(fill=X, pady=(0, 8))
-        self.tasks_button = ttk.Button(task_actions, text="批量删除调控任务", command=self.start_controls)
-        self.tasks_button.pack(side=LEFT)
-        ttk.Combobox(task_actions, textvariable=self.task_filter, values=MODES, state="readonly",
-                     width=12).pack(side=LEFT, padx=8)
-        ttk.Checkbutton(task_actions, text="确认删除调控任务（默认仅预览）",
-                        variable=self.confirm_tasks).pack(side=LEFT)
-
-        progress = ttk.LabelFrame(outer, text="执行进度", padding=8)
-        progress.pack(fill=BOTH, expand=True)
-        columns = ("seq", "account", "status", "step", "elapsed", "total_elapsed", "note")
-        self.tree = ttk.Treeview(progress, columns=columns, show="headings", height=4)
-        for key, text, width in [
-            ("seq", "序号", 70),
-            ("account", "账户 ID", 170),
-            ("status", "状态", 90),
-            ("step", "当前步骤", 220),
-            ("elapsed", "本步耗时", 100),
-            ("total_elapsed", "全步骤耗时", 110),
-            ("note", "备注", 300),
-        ]:
-            self.tree.heading(key, text=text)
-            self.tree.column(key, width=width, anchor="w")
-        self.tree.pack(fill=BOTH, expand=True)
-
-        log_frame = ttk.LabelFrame(outer, text="日志", padding=8)
-        log_frame.pack(fill=BOTH, expand=True, pady=(10, 0))
-        self.log_text = Text(log_frame, height=4, font=("Consolas", 10), bg="#111827", fg="#e5e7eb")
-        self.log_text.pack(fill=BOTH, expand=True)
 
     def update_video_mode(self):
         self.range_box.config(state="disabled" if self.all_videos.get() else "readonly")
-        self.start_button.config(text="一键全量起量" if self.all_videos.get() else "开始素材起量")
+        self.sync_schedule_controls()
+
+    def refresh_login(self):
+        if self.is_running or self.is_loop_waiting:
+            return
+        ids = self.parse_account_ids(self.ids_text.get("1.0", END))
+        if not ids:
+            messagebox.showwarning("刷新登录态", "请先输入一个账户 ID。")
+            return
+        self.stop_event.clear()
+        self.lock_inputs()
+        self.is_running = True
+        self._set_banner_style("running")
+        self.loop_banner_title_var.set("刷新登录态")
+        self.loop_banner_detail_var.set("请在浏览器中登录，进入首个账户后自动关闭。")
+        rpa = self.current_rpa = OceanEngineRPA(self.ui_queue, self.stop_event)
+        self.current_rpas = [rpa]
+        chrome = self.use_system_chrome.get()
+
+        def refresh():
+            try:
+                rpa.open_browser(chrome)
+                rpa.page.goto(MANAGE_URL_PREFIX + ids[0], wait_until="domcontentloaded", timeout=60000)
+                rpa.open_and_wait_for_interactive_manage_page(ids[0])
+                verify_account(rpa.page.url, ids[0])
+                rpa.log("登录态已确认，下次执行将读取当前登录资料。")
+            except Exception as exc:
+                rpa.log(diagnostic(exc, ids[0], "刷新登录态"))
+            finally:
+                rpa.cleanup_browser()
+                rpa.emit("finished", None)
+        self.worker = threading.Thread(target=refresh, daemon=True)
+        self.worker.start()
+
 
     def start_material(self):
         self.last_task_type = "material"
@@ -1763,8 +1678,8 @@ class App:
         self.last_task_type = "delete"
         self.start(task_type="delete")
 
-    def start(self, task_type="material"):
-        if self.worker and self.worker.is_alive():
+    def start(self, task_type="material", manual_retry=False):
+        if self.is_loop_waiting or (self.worker and self.worker.is_alive()):
             messagebox.showinfo("正在执行", "当前已有任务在执行。")
             return
         if self.current_rpa is not None:
@@ -1774,6 +1689,8 @@ class App:
         if not account_ids:
             messagebox.showwarning("缺少账户 ID", "请先输入至少一个账户 ID。")
             return
+        plan = None
+        concurrency, mode, confirmed = 1, None, False
         if task_type == "controls":
             mode, confirmed = self.task_filter.get(), self.confirm_tasks.get()
             self.confirm_tasks.set(False)
@@ -1795,6 +1712,10 @@ class App:
         if task_type == "material":
             try:
                 validate_values(self.budget.get().strip(), self.duration.get().strip())
+                plan = self.build_schedule_config()
+                if manual_retry:
+                    plan.repeat_enabled = False
+                    plan.auto_retry_count = 0
             except ValueError as exc:
                 messagebox.showwarning("起量参数错误", str(exc))
                 return
@@ -1804,7 +1725,8 @@ class App:
                      f"将实际提交 {len(account_ids)} 个账户的起量任务，每个账户按{self.spend_range.get()}消耗降序选最多 100 条视频。\n")
             if self.allow_submit.get() and not messagebox.askyesno(
                 "确认提交",
-                scope +
+                scope + plan.describe() + "。\n" +
+                ("定时循环会持续创建新任务，直到手动停止。\n" if plan.repeat_enabled else "") +
                 f"按账户表单填写起量预算或起量日预算 {self.budget.get()} 元（日预算按天计算），时长 {self.duration.get()} 小时，"
                 f"提高起量力度或放量探索：{'开启' if self.enable_boost_strength.get() else '关闭'}。\n如平台明确拒绝超限预算且后台核实无同名任务，将按上限补交一次。确定提交吗？",
             ):
@@ -1855,13 +1777,10 @@ class App:
         self.update_progress_text()
 
         self.stop_event.clear()
-        self.start_button.config(state="disabled")
-        self.roi_button.config(state="disabled")
-        self.delete_project_button.config(state="disabled")
-        self.tasks_button.config(state="disabled")
-        self.stop_button.config(state="normal")
-        self.retry_failed_button.config(state="disabled")
-        self.export_failed_button.config(state="disabled")
+        self.on_accounts_modified()
+        self.begin_session(task_type, plan, concurrency, mode, confirmed)
+
+    def dispatch(self, account_ids, task_type, concurrency, mode, confirmed):
         rpa = OceanEngineRPA(self.ui_queue, self.stop_event)
         self.current_rpa = rpa
         if task_type == "material":
@@ -1907,6 +1826,11 @@ class App:
 
     def stop(self):
         self.stop_event.set()
+        if self.is_loop_waiting:
+            self.end_session()
+            self.append_log("已取消定时等待。")
+            return
+        self.global_stop.config(state="disabled")
         if self.current_rpa is not None:
             self.current_rpa.abort()
         self.start_button.config(state="disabled")
@@ -1930,20 +1854,16 @@ class App:
             elif kind == "status":
                 self.update_status(payload, redraw=False)
                 refresh = payload["account_id"]
+            elif kind == "tray":
+                payload()
+                if self.exiting:
+                    return
             elif kind == "summary":
+                self.received_summary = True
                 self.apply_summary(payload)
                 refresh = None
             elif kind == "finished":
-                self.refresh_elapsed()
-                self.account_starts.clear()
-                self.start_button.config(state="normal")
-                self.roi_button.config(state="normal")
-                self.delete_project_button.config(state="normal")
-                self.tasks_button.config(state="normal")
-                self.stop_button.config(state="disabled")
-                has_retryable = bool(self.get_failed_or_skipped_accounts())
-                self.retry_failed_button.config(state="normal" if has_retryable else "disabled")
-                self.export_failed_button.config(state="normal" if has_retryable else "disabled")
+                self.finish_round()
         if refresh is not None:
             self.render_queue(current_account=refresh)
         self.refresh_elapsed()
@@ -1966,7 +1886,7 @@ class App:
     def update_status(self, payload, *, redraw=True):
         account_id = payload["account_id"]
         row_id = self.rows.get(account_id)
-        seq = payload.get("seq") or self.get_account_seq(account_id)
+        seq = self.get_account_seq(account_id) or payload.get("seq")
         if not row_id:
             row_id = self.tree.insert("", END, values=(seq, account_id, "", "", "", "", ""))
             self.rows[account_id] = row_id
@@ -1998,10 +1918,13 @@ class App:
                 payload.get("note", ""),
             ),
         )
+        tag = {"已完成":"success", "测试完成":"success", "执行中":"running", "待核实":"retrying",
+               "失败":"fail", "已跳过":"skip", "已停止":"stopped"}.get(status, "pending")
+        self.tree.item(row_id, tags=(tag,))
         self.tree.see(row_id)
         if redraw:
             self.render_queue(current_account=account_id)
-        self.update_progress_text(current_seq=seq, total=payload.get("total"))
+        self.update_progress_text(current_seq=seq, total=len(self.account_ids) or payload.get("total"))
         if payload.get("step") == "回查确认已创建":
             self.append_log(f"回查更新：{self.progress_text.get()}")
 
@@ -2030,6 +1953,11 @@ class App:
         fail_count = sum(1 for status in self.status_by_account.values() if status == "失败")
         current = current_seq or min(done_count + 1, total_count) if total_count else 0
         pending_count = list(self.status_by_account.values()).count("待核实")
+        self.kpi_total_var.set(str(total_count))
+        self.kpi_success_var.set(str(success_count))
+        self.kpi_skip_var.set(str(skip_count))
+        self.kpi_fail_var.set(str(fail_count))
+        self.progressbar.config(value=100 * done_count / max(total_count, 1))
         self.progress_text.set(
             f"账户 {current}/{total_count}，已完成 {done_count}/{total_count}，"
             f"成功 {success_count}，跳过 {skip_count}，失败 {fail_count}"
@@ -2079,7 +2007,8 @@ class App:
             return
         self.ids_text.delete("1.0", END)
         self.ids_text.insert("1.0", "\n".join(retry_accounts))
-        self.start(task_type=self.last_task_type)
+        self.on_accounts_modified()
+        self.start(task_type=self.last_task_type, manual_retry=True)
 
     def export_failed_or_skipped(self):
         export_accounts = self.get_failed_or_skipped_accounts()
@@ -2107,7 +2036,7 @@ class App:
             return
         self.ids_text.delete("1.0", END)
         self.ids_text.insert("1.0", "\n".join(self.failed_accounts))
-        self.start(task_type=self.last_task_type)
+        self.start(task_type=self.last_task_type, manual_retry=True)
 
     def retry_skipped(self):
         if self.worker and self.worker.is_alive():
@@ -2118,7 +2047,7 @@ class App:
             return
         self.ids_text.delete("1.0", END)
         self.ids_text.insert("1.0", "\n".join(self.skipped_accounts))
-        self.start(task_type=self.last_task_type)
+        self.start(task_type=self.last_task_type, manual_retry=True)
 
     def export_failed(self):
         if not self.failed_accounts:
@@ -2151,10 +2080,6 @@ class App:
             return
         Path(path).write_text("\n".join(self.skipped_accounts), encoding="utf-8")
         self.append_log(f"已导出跳过账号：{path}")
-
-    def append_log(self, message):
-        self.log_text.insert(END, f"[{time.strftime('%H:%M:%S')}] {message}\n")
-        self.log_text.see(END)
 
     def export_log(self):
         path = filedialog.asksaveasfilename(
@@ -2193,6 +2118,8 @@ def main():
             APP_DIR = folder.parent.parent
         elif lan_update.check(folder, APP_VERSION[1:]):
             return
+    from ui_theme import enable_windows_dpi_awareness
+    enable_windows_dpi_awareness()
     root = Tk()
     App(root)
     if frozen and lan_update.child_mode():
@@ -2202,13 +2129,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-
-
-
-
-
-
-
