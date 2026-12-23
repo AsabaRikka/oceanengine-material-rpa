@@ -291,6 +291,13 @@ class BoostFlow:
             raise RuntimeError("起量表单已切换，请重新核对预算")
         self.controls.verify(guard.amount, hours, boost)
 
+    def verify_task(self, account, selected):
+        from boost_result import capture_task
+        current = capture_task(self, account, selected)
+        key = self.expected_task
+        if (current.project, current.name, current.count) != (key.project, key.name, key.count):
+            raise RuntimeError("项目或任务名称已变更，未点击确定")
+
     def finish(self, account, selected, budget, hours, boost, allow_submit):
         self.check_stop()
         verify_account(self.page.url, account)
@@ -304,6 +311,15 @@ class BoostFlow:
         if allow_submit is not True:
             self.log("已核对任务底部确定按钮，测试模式未提交。")
             return False
+        if getattr(self,"before_submit",None):
+            self.verify_task(account, selected)
+            amount = self.controls.budget_guard.amount
+            self.before_submit(amount)
+            self.check_stop()
+            self.verify_added(selected)
+            self.controls.verify(amount, hours, boost)
+            self.verify_task(account, selected)
+            self.check_stop()
         try:
             button.click(timeout=5000)
         except PlaywrightError as exc:

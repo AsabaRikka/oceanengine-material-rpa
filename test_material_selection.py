@@ -176,7 +176,10 @@ class ProblemReasonTests(unittest.TestCase):
         rpa.context = Mock()
         rpa.open_and_wait_for_interactive_manage_page = Mock()
         page = rpa.context.new_page.return_value
-        rows = page.locator.return_value.filter.return_value.filter.return_value
+        page.url = "https://ad.oceanengine.com/ad/web/std/manage?aadvid=1"
+        table = page.locator.return_value.filter.return_value
+        table.count.return_value = 1
+        rows = table.locator.return_value.filter.return_value
         rows.count.return_value = 1
         rows.first.locator.return_value.nth.return_value.inner_text.return_value = '测试项目\nID：1'
         with patch('oceanengine_rpa_desktop.MaterialSelector') as selector:

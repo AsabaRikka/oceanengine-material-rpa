@@ -103,6 +103,7 @@ def install(current, target, release, log):
             names = files(stage, part)
             if not names or fingerprint(stage, names) != release["parts"][part]["tree"]:
                 raise ValueError(f"{part} 内容校验失败")
+        (stage/".managed").write_text(json.dumps({p:release["parts"][p]["tree"] for p in PARTS}),encoding="ascii")
         stage.rename(target)
 
 
@@ -142,6 +143,26 @@ def ready(folder, number):
         tmp.replace(tmp.with_suffix(".ready"))
 
 
+def prune(cache, keep, log):
+    # 只处理安装器自己生成且文件完整的旧版本。用户新增文件和旧版无标记目录均保留。
+    for path in cache.iterdir():
+        if (not re.fullmatch(r"\d+\.\d+\.\d+",path.name) or path.name in keep
+                or not path.is_dir() or path.is_symlink() or path.resolve().parent != cache.resolve()):
+            continue
+        try:
+            marker = path/".managed"
+            if not marker.is_file() or set(p.name for p in path.iterdir()) != {EXE,"_internal",".managed"}:
+                continue
+            if any(p.is_symlink() or getattr(p,"is_junction",lambda:False)() for p in path.rglob("*")):
+                continue
+            trees=json.loads(marker.read_text(encoding="ascii"))
+            if all(fingerprint(path,files(path,part)) == trees[part] for part in PARTS):
+                shutil.rmtree(path)
+                log("已清理过期安装缓存 "+path.name)
+        except (ValueError,OSError,KeyError,TypeError) as exc:
+            log("跳过旧版缓存 "+path.name+" "+type(exc).__name__)
+
+
 def switch(root, base, log):
     cache = root / ".updates"
     cache.mkdir(exist_ok=True)
@@ -170,6 +191,7 @@ def switch(root, base, log):
                     candidate = cache / "next"
                     candidate.write_text(new, encoding="ascii")
                     candidate.replace(pointer)
+                    prune(cache,{number,new},log)
                 except OSError:
                     log("无法记录新版本，下次启动重新检查")
                 log("已切换至 " + new)

@@ -7,6 +7,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
 from boost_flow import BoostFlow, LIMIT, PageSizeError, PendingSubmission, confirm_in, verify_account
 from error_log import diagnostic
+from run_history import Round, attach
 from boost_result import capture_task, confirm_submission
 
 
@@ -165,6 +166,12 @@ class VideoPicker:
         return selected
 
 
+def row_ready(page, project):
+    return page.locator("tbody tr.ovui-tr:visible").filter(
+        has=page.locator(".oc-promotion-product-adinfo-name"),
+        has_text=re.compile(rf"ID\s*[:：]\s*{project}(?!\d)")).count() == 1
+
+
 class AllVideos:
     def __init__(self, runner, account):
         self.r, self.account = runner, account
@@ -174,6 +181,7 @@ class AllVideos:
             has=self.page.locator(".oc-promotion-product-adinfo-name")
         ).first.locator("tbody tr.ovui-tr:visible:not(.ovui-t-summary)")
         self.pager = self.page.locator(".ovui-pagination:visible")
+        self.session = runner.session if isinstance(getattr(runner,"session",None),Round) else None
         self.opened = False
         self.done = self.uncertain = self.videos = 0
         self.clicked = self.clicked_videos = 0
@@ -229,7 +237,11 @@ class AllVideos:
     def _open_picker(self, project, number):
         self.r.check_stop()
         if self.opened:
-            self.reload_project_list()
+            reusable = (self.session and self.session.mode=="提交" and
+                        not self.page.locator(".ovui-drawer:visible, .ovui-modal:visible").count()
+                        and row_ready(self.page, project))
+            if not reusable:
+                self.reload_project_list()
         self.opened = True
         row = self.rows.filter(has_text=re.compile(rf"ID\s*[:：]\s*{project}(?!\d)"))
         extra = row.locator("xpath=following-sibling::tr[1]")
@@ -248,7 +260,8 @@ class AllVideos:
                 step = "定位项目行"
                 row.wait_for(timeout=10000)
                 self.page.mouse.move(4, 4)
-                self.page.wait_for_timeout(350)
+                if attempt > 1:
+                    self.page.wait_for_timeout(150 * attempt)
                 cell = row.locator("td").nth(2)
                 if attempt % 2 == 0:
                     cell.evaluate("el=>el.scrollIntoView({block:'center',behavior:'instant'})")
@@ -285,11 +298,30 @@ class AllVideos:
     def run_project(self, project, number, budget, hours, boost, submit, verify):
         picker = self.open_picker(project, number)
         if picker is None:
+            if self.session and submit and self.session.has_batches(self.account, project):
+                raise PendingSubmission("原项目已有提交记录，起量入口不可用，请核对剩余批次")
             self.progress(f"项目 {project} 未开放起量，已跳过")
             return False
         self.stage = "扫描视频"
         pages = picker.snapshot()
-        plan = list(batches(pages))
+        usable = pages
+        used = set()
+        if self.session and submit:
+            used = self.session.recover(self.page,self.account,project)
+            usable = self.session.remaining(self.account,project,pages,used)
+        plan = list(batches(usable))
+        if self.session:
+            self.session.scan(self.account,project,plan,budget)
+            if self.session.mode=="扫描":
+                count = sum(sum(v.values()) for v in usable)
+                self.progress(f"扫描项目 {project}，可选 {count} 条，预计 {len(plan)} 批")
+                self.done += len(plan)
+                self.videos += count
+                return bool(plan)
+            if used and not plan:
+                self.progress(f"项目 {project} 已处理，无需重复提交")
+                self.recovered = True
+                return True
         count = sum(sum(v.values()) for v in pages)
         self.progress(f"项目 {project} 共 {picker.total} 条视频，可选 {count} 条，"
                       f"跳过 {picker.total-count} 条，分 {len(plan)} 个任务，每任务 {budget} 元")
@@ -316,12 +348,15 @@ class AllVideos:
             self.progress(f"{tag} {len(selected)} 条，任务名 {key.name}")
             result = "已填表，未提交"
             self.stage = "提交前检查及确认"
+            after = attach(flow,self.r,key,selected) if submit else None
             if flow.finish(self.account, selected, budget, hours, boost, submit):
                 self.clicked += 1
                 self.clicked_videos += len(selected)
                 self.stage = "提交结果核对"
                 try:
                     result = confirm_submission(self.r, flow, key, selected, hours, boost, verify_history=verify)
+                    if after:
+                        after(result)
                 except PendingSubmission:
                     raise
                 except Exception as exc:
@@ -333,6 +368,9 @@ class AllVideos:
 
     def run(self, budget, hours, boost, submit, verify):
         projects = self.projects()
+        self.recovered = False
+        if self.session and submit:
+            projects = self.session.freeze(self.account,projects)
         errors, skipped, pending = [], 0, []
         for project, number in projects.items():
             self.stage, self.batch = "打开项目", ""
@@ -363,8 +401,9 @@ class AllVideos:
         self.r.check_stop()
         if errors:
             raise RuntimeError(errors[0] + "。 " + note)
-        if not self.done:
+        if not self.done and not self.recovered:
             return False
-        self.r.status(self.account, "已完成" if submit else "测试完成", "全项目视频起量", note=note)
+        label = "扫描完成" if self.session and self.session.mode=="扫描" else "项目全素材起量"
+        self.r.status(self.account, "已完成" if submit else "测试完成", label, note=note)
         self.r.log(f"{self.account}：{note}")
         return True

@@ -76,10 +76,12 @@ class TaskPanel:
         )
         ttk.Checkbutton(
             global_bar,
-            text="优先使用系统 Chrome",
+            text="系统 Chrome",
             variable=self.use_system_chrome,
             style="Card.TCheckbutton",
         ).pack(side=LEFT)
+        ttk.Checkbutton(global_bar,text="智能限流",variable=self.adaptive,
+                        style="Card.TCheckbutton").pack(side=LEFT,padx=p(4))
         ttk.Button(
             global_bar,
             text="刷新登录态",
@@ -203,7 +205,7 @@ class TaskPanel:
         ttk.Label(retry_row, text="失败/跳过自动重试", style="LoopText.TLabel").pack(side=LEFT)
         self.auto_retry_spin = ttk.Spinbox(retry_row, from_=0, to=10, textvariable=self.auto_retry_count, width=4)
         self.auto_retry_spin.pack(side=LEFT, padx=p(6))
-        ttk.Label(retry_row, text="次（0=不重试，间隔5秒）", style="LoopMuted.TLabel").pack(side=LEFT)
+        ttk.Label(retry_row, text="次（0=不重试，间隔5~30秒）", style="LoopMuted.TLabel").pack(side=LEFT)
 
         ttk.Checkbutton(
             loop_box,
@@ -230,6 +232,13 @@ class TaskPanel:
         )
         self.stop_button.pack(side=LEFT, padx=(p(8), 0))
 
+        tools = ttk.Frame(actions,style="Card.TFrame")
+        tools.pack(fill=X,pady=(p(5),0))
+        self.extra_buttons = []
+        for title,cmd in (("仅扫描预估",self.scan),("保护与模板",self.open_settings),("历史与续跑",self.open_history)):
+            button = ttk.Button(tools,text=title,style="Small.TButton",command=cmd)
+            button.pack(side=LEFT,fill=X,expand=True,padx=p(1))
+            self.extra_buttons.append(button)
         self.run_now_button = ttk.Button(
             actions,
             text="⏩ 跳过等待，立即执行下一轮",
@@ -263,6 +272,8 @@ class TaskPanel:
             wraplength=p(430),
             justify=LEFT,
         ).pack(anchor="w", pady=(0, p(14)))
+        ttk.Checkbutton(tab_cleanup, text="每户结束后关页（仅预览也关闭，删除时回读结果）",
+                        variable=self.close_materials, style="Card.TCheckbutton").pack(anchor="w")
         self.select_materials_button = ttk.Button(
             tab_cleanup,
             text="开始批量清理问题素材",
@@ -286,13 +297,8 @@ class TaskPanel:
             roi_row, text="批量修改 ROI", style="Secondary.TButton", command=self.start_roi
         )
         self.roi_button.pack(side=RIGHT)
-        ttk.Label(
-            tab_tools,
-            text="是否点击最终确定复用“素材起量”页中的“允许点击确定提交任务”开关。",
-            style="CardMuted.TLabel",
-            wraplength=p(430),
-            justify=LEFT,
-        ).pack(anchor="w", pady=(0, p(10)))
+        ttk.Checkbutton(tab_tools, text="允许实际修改 ROI（独立确认）",
+                        variable=self.roi_submit, style="Card.TCheckbutton").pack(anchor="w")
         ttk.Separator(tab_tools, orient=HORIZONTAL).pack(fill=X, pady=p(6))
 
         ad_panel = ttk.Frame(tab_tools, style="Card.TFrame")

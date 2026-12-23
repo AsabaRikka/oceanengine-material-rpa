@@ -16,6 +16,7 @@ class MaterialSelector:
     """素材选择与受保护删除；不操作投放开关。"""
 
     def __init__(self, page, stop_event, log):
+        self.guard = None
         self.page = page
         self.stop_event = stop_event
         self.log = log
@@ -202,6 +203,11 @@ class MaterialSelector:
             raise RuntimeError('删除已阻止：确认弹窗的素材数量不一致')
         self.check_stop()
         # 最终确认只点击一次；超时也不自动重试提交。
-        dialog.get_by_role('button', name='确定', exact=True).click(timeout=3000)
+        if self.guard:
+            self.guard()
+        self.check_stop()
+        from project_ops import submitted
+        with submitted("删除素材"):
+            dialog.get_by_role('button', name='确定', exact=True).click(timeout=3000)
         self.log(f'已点击确定提交 {len(expected)} 条素材删除，按任务完成处理；不等待后台结果。')
         return len(expected)

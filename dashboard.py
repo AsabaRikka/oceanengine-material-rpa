@@ -70,6 +70,7 @@ class Dashboard:
         )
         self.banner_detail_label.pack(anchor="w", pady=(p(3), p(6)))
 
+        ttk.Label(self.banner_body,textvariable=self.metrics_var,style="CardText.TLabel").pack(anchor="w",pady=(0,p(4)))
         self.progressbar = ttk.Progressbar(
             self.banner_body,
             style="Modern.Horizontal.TProgressbar",
@@ -183,6 +184,7 @@ class Dashboard:
         log_header.pack(fill=X, pady=(0, p(6)))
         ttk.Label(log_header, text="实时运行日志", style="CardTitle.TLabel").pack(side=LEFT)
         ttk.Button(log_header, text="清空日志", style="Small.TButton", command=self.clear_log).pack(side=RIGHT)
+        ttk.Button(log_header,text="诊断包",style="Small.TButton",command=self.bundle).pack(side=RIGHT)
         ttk.Button(log_header, text="导出报错日志", style="Small.TButton", command=self.export_log).pack(
             side=RIGHT, padx=(0, p(6))
         )
@@ -245,7 +247,13 @@ class Dashboard:
             tag = "accent"
         self.log_text.insert(END, f"[{time.strftime('%H:%M:%S')}] ", ("time",))
         self.log_text.insert(END, f"{text}\n", (tag,))
+        if int(self.log_text.index("end-1c").split(".")[0]) > 2500:
+            self.log_text.delete("1.0","501.0")
         self.log_text.see(END)
+        try:
+            self.diag.log(text,tag=="error")
+        except OSError as exc:
+            self.log_text.insert(END,f"日志写入失败 {exc}\n",("error",))
 
     def show_details(self, event):
         from tkinter import messagebox

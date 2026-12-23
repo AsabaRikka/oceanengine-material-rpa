@@ -12,7 +12,11 @@ from task_panel import TaskPanel
 from dashboard import Dashboard
 
 
-class DesktopView(TaskPanel, Dashboard):
+from console_tools import ConsoleTools
+from account_import import load_accounts
+
+
+class DesktopView(TaskPanel, Dashboard, ConsoleTools):
     def setup_view(self, version):
         self.version = version
         self.dpi_scale = get_dpi_scale(self.root)
@@ -122,6 +126,12 @@ class DesktopView(TaskPanel, Dashboard):
 
         header_right = Frame(header, bg=PALETTE["surface"])
         header_right.pack(side=RIGHT, padx=(p(12), p(16)), pady=p(10))
+        self.pause_button = ttk.Button(header_right,text="暂停",style="Small.TButton",
+                                       command=self.toggle_pause,state="disabled")
+        self.pause_button.pack(side=LEFT)
+        self.emergency = ttk.Button(header_right,text="紧急停止",style="Danger.TButton",
+                                    command=self.emergency_stop,state="disabled")
+        self.emergency.pack(side=LEFT,padx=p(3))
         self.global_stop = ttk.Button(header_right, text="停止", style="Danger.TButton",
                                       command=self.stop, state="disabled")
         self.global_stop.pack(side=LEFT, padx=p(6))
@@ -230,6 +240,13 @@ class DesktopView(TaskPanel, Dashboard):
             return
         self.exit_app()
 
+    def finish_exit(self):
+        if self.worker and self.worker.is_alive():
+            self.root.after(200, self.finish_exit)
+            return
+        self.is_running = self.is_loop_waiting = False
+        self.exit_app()
+
     def exit_app(self):
         if self.is_running or self.is_loop_waiting or (self.worker and self.worker.is_alive()):
             self.restore_from_tray()
@@ -241,7 +258,11 @@ class DesktopView(TaskPanel, Dashboard):
             self.exit_prompt = False
             if not ok:
                 return
-            self.stop_event.set()
+            self.emergency_stop()
+            if self.worker and self.worker.is_alive():
+                self.exit_prompt = True
+                self.root.after(200, self.finish_exit)
+                return
             for rpa in list(self.current_rpas or ([self.current_rpa] if self.current_rpa else [])):
                 rpa.abort()
         if self.tray:
@@ -257,21 +278,16 @@ class DesktopView(TaskPanel, Dashboard):
     def import_accounts_from_file(self):
         path = filedialog.askopenfilename(
             title="选择账户 ID 文本文件",
-            filetypes=[("文本文件", "*.txt;*.csv"), ("所有文件", "*.*")],
+            filetypes=[("文本文件", "*.txt;*.csv;*.xlsx"), ("所有文件", "*.*")],
         )
         if not path:
             return
         try:
-            try:
-                raw = Path(path).read_text(encoding="utf-8-sig")
-            except UnicodeDecodeError:
-                raw = Path(path).read_text(encoding="gbk")
-        except (UnicodeError, OSError) as exc:
-            messagebox.showerror("读取失败", str(exc))
+            ids = load_accounts(path)
+        except Exception as exc:
+            messagebox.showerror("读取失败",str(exc))
             return
-        ids = self.parse_account_ids(raw)
         if not ids:
-            messagebox.showwarning("未识别到账户", "所选文件中未找到有效的数字账户 ID。")
             return
         self.ids_text.delete("1.0", END)
         self.ids_text.insert("1.0", "\n".join(ids))

@@ -1,4 +1,6 @@
 """Tk 主线程管理轮次。工作线程仍使用现有的单户与并发执行入口。"""
+import time
+from run_history import Round
 from datetime import datetime, timedelta
 from tkinter import ttk
 from schedule_manager import (SCHEDULE_MODE_INTERVAL, SCHEDULE_MODE_DAILY_TIMES, ScheduleConfig,
@@ -90,6 +92,14 @@ class ScheduleView:
             self.root.after_cancel(self.timer)
             self.timer = None
         self.is_running = self.is_loop_waiting = False
+        self.pause.clear()
+        self.pause_button.config(state="disabled",text="暂停")
+        self.emergency.config(state="disabled")
+        if self.plan and (self.plan.repeat_enabled or self.plan.auto_retry_count):
+            self.allow_submit.set(False)
+        if self.run_lock:
+            self.run_lock.close()
+            self.run_lock = None
         self.plan = self.next_run_at = None
         self.loop_round = 0
         for child in self.locked:
@@ -123,12 +133,18 @@ class ScheduleView:
             self.launch_round()
 
     def wait_round(self, retry=False):
+        self.pause_button.config(state="normal" if self.pause.is_set() else "disabled",text="继续" if self.pause.is_set() else "暂停")
         self.is_running = False
         self.is_loop_waiting = True
         self.retry_wait = retry
         cfg = self.plan
         if retry:
-            self.next_run_at = datetime.now() + timedelta(seconds=cfg.retry_delay_seconds)
+            delay = cfg.retry_delay_seconds
+            notes = [str(self.tree.item(self.rows[a], "values")[-1]).lower()
+                     for a in self.retry_ids if a in self.rows]
+            if any(word in note for note in notes for word in ("timeout","超时","net::","网络")):
+                delay = min(30, delay * 2 ** min(3, self.attempt))
+            self.next_run_at = datetime.now() + timedelta(seconds=delay)
         else:
             self.next_run_at = compute_next_run_time(cfg.mode, cfg.interval_minutes, cfg.schedule_times)
         self.run_now_button.config(state="disabled" if retry else "normal")
@@ -140,7 +156,7 @@ class ScheduleView:
         self.timer = None
         if not self.is_loop_waiting:
             return
-        if self.exit_prompt:
+        if self.exit_prompt or self.pause.is_set():
             self.timer = self.root.after(500, self.tick_countdown)
             return
         seconds = (self.next_run_at - datetime.now()).total_seconds()
@@ -153,7 +169,7 @@ class ScheduleView:
         self.timer = self.root.after(500, self.tick_countdown)
 
     def trigger_next_round_now(self):
-        if self.is_loop_waiting and not self.retry_wait and not self.exit_prompt:
+        if self.is_loop_waiting and not self.retry_wait and not self.exit_prompt and not self.pause.is_set():
             if self.timer is not None:
                 self.root.after_cancel(self.timer)
                 self.timer = None
@@ -201,11 +217,45 @@ class ScheduleView:
         self.loop_banner_title_var.set(title)
         self.loop_banner_detail_var.set(self.plan.describe() if self.plan else "请在任务浏览器内完成登录或检查操作。")
         self.append_log(f"{title} · {len(ids)} 个账户")
-        self.dispatch(ids, *self.dispatch_args)
+        self.pause_button.config(state="normal")
+        self.emergency.config(state="normal")
+        try:
+            if not retry:
+                kind = self.dispatch_args[0]
+                flag = {"material":"allow_submit","roi":"roi_submit","controls":"confirm_tasks",
+                        "delete":"allow_confirm_delete_project","select_materials":"confirm_delete_materials",
+                        "ad_toggle":"allow_ad_toggle"}[kind]
+                mode = "扫描" if self.last_scan else "提交" if self.last_settings[flag] else "预览"
+                values = self.snapshot_settings(True)
+                if mode=="提交" and not self.run_lock:
+                    import msvcrt
+                    self.local.mkdir(exist_ok=True,parents=True)
+                    self.run_lock = (self.local/"active.lock").open("a+b")
+                    msvcrt.locking(self.run_lock.fileno(),msvcrt.LK_NBLCK,1)
+                self.session = Round(self.local,ids,values,self.limits(),kind,mode,self.resume_path)
+                self.session.diag = self.diag
+                self.started_at = time.monotonic()
+            self.dispatch(ids, *self.dispatch_args)
+        except Exception as exc:
+            self.append_log(f"启动失败，请检查参数、目录权限及其他正在运行的实例 {exc}")
+            self.end_session()
 
     def finish_round(self):
         self.refresh_elapsed()
         self.account_starts.clear()
+        for account in getattr(self,"round_ids",[]):
+            if self.status_by_account.get(account) in ("等待中","执行中"):
+                self.update_status(dict(account_id=account,status="已取消" if self.stop_event.is_set() else "失败",
+                                        step="未继续执行" if self.stop_event.is_set() else "工作线程中断"),redraw=False)
+        self.render_queue()
+        if self.session:
+            try:
+                self.session.end({a:self.status_by_account[a] for a in self.session.data["ids"] if a in self.status_by_account})
+                self.diag.summary(self.session.path.stem,self.status_by_account)
+                self.refresh_metrics(True)
+            except OSError as exc:
+                self.append_log(f"保存历史失败，停止后续轮次 {exc}")
+                self.stop_event.set()
         if not self.plan or self.stop_event.is_set() or not self.received_summary:
             self.end_session()
             return
@@ -221,6 +271,9 @@ class ScheduleView:
                 self.append_log(f"{account}：{state}，已从后续定时轮次排除。")
         if self.retry_ids and self.attempt < self.plan.auto_retry_count:
             self.wait_round(retry=True)
+        elif self.limits()["rounds"] and self.loop_round >= self.limits()["rounds"]:
+            self.append_log("已达到循环轮数上限")
+            self.end_session()
         elif self.plan.repeat_enabled and len(self.excluded) < len(self.account_ids):
             self.wait_round()
         else:

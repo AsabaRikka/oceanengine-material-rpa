@@ -4,7 +4,8 @@ import hashlib
 import json
 import re
 import tempfile
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import ZipFile
+from package_local import put
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from lan_update import EXE, PARTS, PUBLIC, files, fingerprint, version
@@ -23,9 +24,9 @@ def build(root, number, output, key):
             raise ValueError(part)
         with tempfile.TemporaryDirectory(dir=output) as tmp:
             archive = Path(tmp) / "part.zip"
-            with ZipFile(archive, "x", ZIP_DEFLATED, compresslevel=5) as z:
+            with ZipFile(archive, "x") as z:
                 for name in names:
-                    z.write(root / name, name)
+                    put(z,name,(root/name).read_bytes())
             with archive.open("rb") as f:
                 sha = hashlib.file_digest(f, "sha256").hexdigest()
             parts[part] = dict(sha256=sha, size=archive.stat().st_size, tree=fingerprint(root, names))

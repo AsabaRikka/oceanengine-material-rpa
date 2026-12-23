@@ -35,7 +35,8 @@ from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values
 from material_selection import MaterialSelector
 
 
-APP_VERSION = "V2.8.1"
+from run_history import Round, attach
+APP_VERSION = "V2.9.0"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -46,7 +47,11 @@ class SkipAccount(Exception):
     pass
 
 
-class OceanEngineRPA:
+from project_ops import ProjectOps, identity, projects
+from work_pool import parallel
+
+
+class OceanEngineRPA(ProjectOps):
     def __init__(self, ui_queue, stop_event, storage_state_path=None, sequence_offset=0, total_accounts=0):
         self.ui_queue = ui_queue
         self.stop_event = stop_event
@@ -58,7 +63,12 @@ class OceanEngineRPA:
         self.page = None
         self.keep_browser_open = False
         self.abort_requested = False
+        self.pause = threading.Event()
+        self.session = None
+        self.feedback = lambda error: None
+        self.adaptive = self.close_materials = False
         self.active_seq = None
+        self.emergency = threading.Event()
         self.budget_guards = []
         self.spend_range = RANGES[0]
         self.all_videos = False
@@ -107,176 +117,35 @@ class OceanEngineRPA:
             self.log(f"{account_id}：{step_name}完成，耗时 {elapsed}")
 
     def run(self, account_ids, budget, duration, use_system_chrome, allow_submit, enable_boost_strength, verify_history=False):
-        self.close_boost_pages = self.auto_close
-        summary = {"success": 0, "skip": 0, "fail": 0, "stopped": 0, "failed_accounts": [], "skipped_accounts": []}
-        try:
-            self.open_browser(use_system_chrome)
-            self.total_accounts = len(account_ids)
-            for index, account_id in enumerate(account_ids, 1):
-                self.active_seq = index
-                if self.stop_event.is_set():
-                    self.status(account_id, "已停止", "停止执行", note="用户停止")
-                    summary["stopped"] += 1
-                    break
-                try:
-                    self.process_account(account_id, budget, duration, allow_submit, enable_boost_strength, verify_history)
-                    summary["success"] += 1
-                except PendingSubmission as exc:
-                    self.record_pending(summary, account_id, exc)
-                except SkipAccount as exc:
-                    self.status(account_id, "已跳过", "跳过账户", note=str(exc))
-                    self.log(f"{account_id}：已跳过，原因：{exc}")
-                    summary["skip"] += 1
-                    summary["skipped_accounts"].append(account_id)
-                except Exception as exc:
-                    if self.stop_event.is_set():
-                        self.status(account_id, "已停止", "停止执行", note="用户停止")
-                        summary["stopped"] += 1
-                        break
-                    message = str(exc).partition("\n")[0] or type(exc).__name__
-                    self.status(account_id, "失败", "账户处理失败", note=message)
-                    self.log(f"{account_id}：执行失败，已记录并继续下一个账户。原因：{traceback.format_exc()}")
-                    summary["fail"] += 1
-                    summary["failed_accounts"].append(account_id)
-                finally:
-                    if self.close_boost_pages:
-                        more = index < len(account_ids) and not self.stop_event.is_set()
-                        self.close_completed(account_id, self.page, more)
-            self.log(
-                "全部账户处理流程结束。"
-                f"成功 {summary['success']} 个，跳过 {summary['skip']} 个，失败 {summary['fail']} 个。"
-            )
-        except Exception:
-            self.log("执行异常：\n" + traceback.format_exc())
-        finally:
-            self.emit("summary", summary)
-            self.cleanup_browser()
-            self.emit("finished", None)
+        self.single("material", account_ids, (budget, duration, allow_submit, enable_boost_strength, verify_history), use_system_chrome)
 
     def run_roi(self, account_ids, roi_value, use_system_chrome, allow_submit):
-        summary = {"success": 0, "skip": 0, "fail": 0, "stopped": 0, "failed_accounts": [], "skipped_accounts": []}
-        try:
-            self.open_browser(use_system_chrome)
-            self.total_accounts = len(account_ids)
-            for index, account_id in enumerate(account_ids, 1):
-                self.active_seq = index
-                if self.stop_event.is_set():
-                    self.status(account_id, "已停止", "停止执行", note="用户停止")
-                    summary["stopped"] += 1
-                    break
-                try:
-                    self.process_roi_account(account_id, roi_value, allow_submit)
-                    summary["success"] += 1
-                except SkipAccount as exc:
-                    self.status(account_id, "已跳过", "跳过账户", note=str(exc))
-                    self.log(f"{account_id}：ROI 修改流程已跳过，原因：{exc}")
-                    summary["skip"] += 1
-                    summary["skipped_accounts"].append(account_id)
-                except Exception as exc:
-                    if self.stop_event.is_set():
-                        self.status(account_id, "已停止", "停止执行", note="用户停止")
-                        summary["stopped"] += 1
-                        break
-                    message = str(exc).splitlines()[0]
-                    self.status(account_id, "失败", "ROI 修改失败", note=message)
-                    self.log(f"{account_id}：ROI 修改失败，已记录并继续下一个账户。原因：{exc}")
-                    summary["fail"] += 1
-                    summary["failed_accounts"].append(account_id)
-            self.log(
-                "批量修改 ROI 系数流程结束。"
-                f"成功 {summary['success']} 个，跳过 {summary['skip']} 个，失败 {summary['fail']} 个。"
-            )
-        except Exception:
-            self.log("执行异常：\n" + traceback.format_exc())
-        finally:
-            self.emit("summary", summary)
-            self.cleanup_browser()
-            self.emit("finished", None)
+        self.single("roi", account_ids, (roi_value, allow_submit), use_system_chrome)
 
     def run_delete_projects(self, account_ids, use_system_chrome, allow_confirm_delete):
-        summary = {"success": 0, "skip": 0, "fail": 0, "stopped": 0, "failed_accounts": [], "skipped_accounts": []}
-        try:
-            self.open_browser(use_system_chrome)
-            self.total_accounts = len(account_ids)
-            for index, account_id in enumerate(account_ids, 1):
-                self.active_seq = index
-                if self.stop_event.is_set():
-                    self.status(account_id, "已停止", "停止执行", note="用户停止")
-                    summary["stopped"] += 1
-                    break
-                try:
-                    self.process_delete_project_account(account_id, allow_confirm_delete)
-                    summary["success"] += 1
-                except SkipAccount as exc:
-                    self.status(account_id, "已跳过", "跳过账户", note=str(exc))
-                    self.log(f"{account_id}：删除项目流程已跳过，原因：{exc}")
-                    summary["skip"] += 1
-                    summary["skipped_accounts"].append(account_id)
-                except Exception as exc:
-                    if self.stop_event.is_set():
-                        self.status(account_id, "已停止", "停止执行", note="用户停止")
-                        summary["stopped"] += 1
-                        break
-                    message = str(exc).splitlines()[0]
-                    self.status(account_id, "失败", "删除项目失败", note=message)
-                    self.log(f"{account_id}：删除项目失败，已记录并继续下一个账户。原因：{exc}")
-                    summary["fail"] += 1
-                    summary["failed_accounts"].append(account_id)
-            self.log(
-                "批量删除项目流程结束。"
-                f"成功 {summary['success']} 个，跳过 {summary['skip']} 个，失败 {summary['fail']} 个。"
-            )
-        except Exception:
-            self.log("执行异常：\n" + traceback.format_exc())
-        finally:
-            self.emit("summary", summary)
-            self.cleanup_browser()
-            self.emit("finished", None)
+        self.single("delete", account_ids, (allow_confirm_delete,), use_system_chrome)
 
     def run_ad_toggle(self, account_ids, target_state, use_system_chrome, allow_toggle):
-        summary = {"success": 0, "skip": 0, "fail": 0, "stopped": 0, "failed_accounts": [], "skipped_accounts": []}
+        self.single("ad_toggle", account_ids, (target_state, allow_toggle), use_system_chrome)
+
+    def run_select_materials(self, account_ids, use_system_chrome, confirm_delete=False):
+        self.single("select_materials", account_ids, (confirm_delete,), use_system_chrome)
+
+    def single(self, kind, ids, args, chrome):
         try:
-            self.open_browser(use_system_chrome)
-            self.total_accounts = len(account_ids)
-            for index, account_id in enumerate(account_ids, 1):
-                self.active_seq = index
-                if self.stop_event.is_set():
-                    self.status(account_id, "已停止", "停止执行", note="用户停止")
-                    summary["stopped"] += 1
-                    break
-                try:
-                    self.process_ad_toggle_account(account_id, target_state, allow_toggle)
-                    summary["success"] += 1
-                except SkipAccount as exc:
-                    self.status(account_id, "已跳过", "跳过账户", note=str(exc))
-                    self.log(f"{account_id}：广告状态流程已跳过，原因：{exc}")
-                    summary["skip"] += 1
-                    summary["skipped_accounts"].append(account_id)
-                except Exception as exc:
-                    if self.stop_event.is_set():
-                        self.status(account_id, "已停止", "停止执行", note="用户停止")
-                        summary["stopped"] += 1
-                        break
-                    message = str(exc).splitlines()[0]
-                    self.status(account_id, "失败", "广告状态处理失败", note=message)
-                    self.log(f"{account_id}：广告状态处理失败，已记录并继续下一个账户。原因：{exc}")
-                    summary["fail"] += 1
-                    summary["failed_accounts"].append(account_id)
-            self.log(
-                "批量暂停/开启广告流程结束。"
-                f"成功 {summary['success']} 个，跳过 {summary['skip']} 个，失败 {summary['fail']} 个。"
-            )
+            self.emit("summary", self.run_worker(kind, ids, args, chrome))
         except Exception:
-            self.log("执行异常：\n" + traceback.format_exc())
+            self.log("任务中断 " + traceback.format_exc())
+            self.stop_event.set()
         finally:
-            self.emit("summary", summary)
             self.cleanup_browser()
             self.emit("finished", None)
 
     def run_worker(self, task_type, account_ids, task_args, use_system_chrome):
         if task_type == "controls":
             return run_controls(self, account_ids, use_system_chrome, *task_args, worker=True)
-        self.close_boost_pages = task_type == "material" and self.auto_close
+        self.close_boost_pages = ((task_type == "material" and self.auto_close)
+                                  or (task_type == "select_materials" and self.close_materials))
         summary = {"success": 0, "skip": 0, "fail": 0, "stopped": 0, "failed_accounts": [], "skipped_accounts": []}
         try:
             self.open_browser(use_system_chrome)
@@ -287,8 +156,13 @@ class OceanEngineRPA:
                 if self.stop_event.is_set():
                     self.status(account_id, "已停止", "停止执行", note="用户停止")
                     summary["stopped"] += 1
+                    if isinstance(account_ids,list):
+                        for waiting in account_ids[local_index:]:
+                            self.status(waiting,"已取消","未执行")
+                            summary["stopped"] += 1
                     break
                 try:
+                    self.check_stop()
                     if task_type == "material":
                         self.process_account(account_id, *task_args)
                     elif task_type == "roi":
@@ -301,9 +175,13 @@ class OceanEngineRPA:
                         self.process_select_materials_account(account_id, *task_args)
                     else:
                         raise RuntimeError(f"不支持的并发任务类型：{task_type}")
+                    if self.session:
+                        self.session.outcome(account_id, "已完成" if self.session.mode=="提交" else "测试完成",self.pause,self.log)
+                    self.feedback("")
                     summary["success"] += 1
                 except PendingSubmission as exc:
                     self.record_pending(summary, account_id, exc)
+                    self.record_error(account_id, exc, "待核实")
                 except SkipAccount as exc:
                     self.status(account_id, "已跳过", "跳过账户", note=str(exc))
                     summary["skip"] += 1
@@ -312,10 +190,16 @@ class OceanEngineRPA:
                     if self.stop_event.is_set():
                         self.status(account_id, "已停止", "停止执行", note="用户停止")
                         summary["stopped"] += 1
+                        if isinstance(account_ids,list):
+                            for waiting in account_ids[local_index:]:
+                                self.status(waiting,"已取消","未执行")
+                                summary["stopped"] += 1
                         break
                     message = str(exc).partition("\n")[0] or type(exc).__name__
+                    self.record_error(account_id, exc, "失败")
+                    self.feedback(message)
                     self.status(account_id, "失败", "账户处理失败", note=message)
-                    self.log(f"{account_id}：并发处理失败，已继续下一个账户。原因：{traceback.format_exc()}")
+                    self.log(diagnostic(exc, account_id, "账户处理失败"))
                     summary["fail"] += 1
                     summary["failed_accounts"].append(account_id)
                 finally:
@@ -326,108 +210,53 @@ class OceanEngineRPA:
             self.emit("worker_finished", summary)
         return summary
 
-    def run_select_materials(self, account_ids, use_system_chrome, confirm_delete=False):
-        try:
-            summary = self.run_worker("select_materials", account_ids, (confirm_delete,), use_system_chrome)
-            self.emit("summary", summary)
-        except Exception:
-            self.log("素材勾选异常：\n" + traceback.format_exc())
-        finally:
-            self.cleanup_browser()
-            self.emit("finished", None)
-
     def process_select_materials_account(self, account_id, confirm_delete=False):
         self.check_stop()
-        self.page = self.context.new_page()
+        if not self.close_materials:
+            self.page = self.context.new_page()
         self.page.set_default_timeout(10_000)
         self.keep_browser_open = True
         with self.timed_step(account_id, "打开账户并等待加载"):
-            self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=60_000)
+            self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=30_000)
             self.open_and_wait_for_interactive_manage_page(account_id)
         with self.timed_step(account_id, "打开首个项目的视频素材"):
-            rows = self.page.locator('tr.ovui-tr').filter(
-                has_text=re.compile(r"ID\s*[:：]\s*\d+")
-            ).filter(has_text="预算")
-            if not rows.count():
-                raise SkipAccount("当前页没有可打开的项目")
-            title = rows.first.locator('td').nth(2).inner_text().splitlines()[0].strip()
-            if not title:
-                raise RuntimeError("项目名称为空，未尝试点击")
-            rows.first.get_by_text(title, exact=True).click(timeout=5000)
+            self.guard_account(account_id)
+            row = projects(self.page).first
+            key = identity(row)
+            row.locator(".oc-promotion-product-adinfo-name").click(timeout=5000)
+            def check_target():
+                self.guard_account(account_id)
+                drawer = self.page.locator(".ovui-drawer:visible").filter(
+                    has_text=re.compile(rf"项目ID\s*[:：]\s*{key}(?!\d)"))
+                if drawer.count() != 1 or not drawer.filter(has_text="素材名称和ID").count():
+                    raise RuntimeError("素材面板与项目不一致")
         with self.timed_step(account_id, "跨页勾选重复投放及审核不通过素材"):
             selector = MaterialSelector(self.page, self.stop_event, self.log)
+            selector.guard = check_target
             result = selector.select_all_pages()
         note = (f"已勾选 {result['selected']} 条；重复投放 {result['duplicate']} 条，"
                 f"审核不通过 {result['rejected']} 条（可重叠）；{result['pages']} 页")
         if confirm_delete:
             with self.timed_step(account_id, "核对并确认删除问题素材"):
                 result['submitted_delete'] = selector.delete_selected(result, confirmed=True)
+                if self.close_materials and result['submitted_delete']:
+                    try:
+                        self.page.locator(".ovui-modal:visible").filter(has_text="确定要删除吗").wait_for(state="hidden", timeout=10000)
+                        check_target()
+                        if set(result["materials"]).intersection(selector.scan_all_pages()):
+                            raise RuntimeError("删除后列表仍有目标素材")
+                    except Exception as exc:
+                        raise PendingSubmission(f"请核实素材删除结果 {exc}") from exc
             if result['submitted_delete']:
-                self.status(account_id, "已完成", "已点击确定提交删除", note=f"提交 {result['submitted_delete']} 条；未等待后台结果")
-                self.log(f"{account_id}：已完成删除确认点击，保留标签页供平台后台处理。")
+                self.status(account_id, "已完成", "已核实删除" if self.close_materials else "已点击确定，未核实", note=note)
+                self.log(f"{account_id}：已完成删除确认点击，自动关页={self.close_materials}。")
             else:
                 self.status(account_id, "已完成", "没有问题素材，无需删除", note="未点击删除按钮")
                 self.log(f"{account_id}：没有问题素材，无需删除。")
         else:
-            self.status(account_id, "已完成", "问题素材已勾选，未删除", note=note)
-            self.log(f"{account_id}：{note}。已保留独立标签页。")
+            self.status(account_id, "测试完成", "问题素材已勾选，未删除", note=note)
+            self.log(f"{account_id}：{note}。自动关页={self.close_materials}。")
         return result
-
-    def process_ad_toggle_account(self, account_id, target_state, allow_toggle):
-        self.status(account_id, "执行中", "准备识别广告状态")
-        with self.timed_step(account_id, "打开账户链接"):
-            self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=60_000)
-
-        with self.timed_step(account_id, "等待页面加载/登录"):
-            self.open_and_wait_for_interactive_manage_page(account_id)
-
-        with self.timed_step(account_id, "识别广告当前状态"):
-            descriptors = self.get_ad_switch_descriptors()
-            if not descriptors:
-                raise SkipAccount("当前账户没有可识别的广告开关")
-            current_on = sum(1 for item in descriptors if item["enabled"])
-            current_off = len(descriptors) - current_on
-            self.log(
-                f"{account_id}：识别到 {len(descriptors)} 个广告，"
-                f"当前开启 {current_on} 个、暂停 {current_off} 个，目标状态：{target_state}。"
-            )
-
-        target_enabled = target_state == "开启"
-        matched = sum(1 for item in descriptors if item["enabled"] == target_enabled)
-        pending = len(descriptors) - matched
-        if pending == 0:
-            self.status(account_id, "已完成", "广告状态已符合目标", note=f"共 {len(descriptors)} 个，无需操作")
-            self.log(f"{account_id}：所有广告已经是“{target_state}”状态，无需点击。")
-            return True
-
-        if not allow_toggle:
-            self.keep_browser_open = True
-            self.status(
-                account_id,
-                "测试完成",
-                "已识别，未修改",
-                note=f"目标{target_state}，待修改 {pending} 个；未勾选实际修改",
-            )
-            self.log(f"{account_id}：测试模式仅识别状态，未修改 {pending} 个广告。")
-            return True
-
-        changed = 0
-        with self.timed_step(account_id, f"批量{target_state}广告"):
-            for _ in range(len(descriptors) + 2):
-                self.check_stop()
-                current = self.get_ad_switch_descriptors()
-                candidate = next((item for item in current if item["enabled"] != target_enabled), None)
-                if candidate is None:
-                    break
-                self.click_ad_switch_at(candidate["row_index"])
-                self.wait_for_ad_switch_state(candidate["row_index"], target_enabled)
-                changed += 1
-        remaining = [item for item in self.get_ad_switch_descriptors() if item["enabled"] != target_enabled]
-        if remaining:
-            raise RuntimeError(f"仍有 {len(remaining)} 个广告未切换到“{target_state}”")
-        self.status(account_id, "已完成", f"广告已{target_state}", note=f"共 {len(descriptors)} 个，实际修改 {changed} 个")
-        self.log(f"{account_id}：广告状态已全部切换为“{target_state}”，修改 {changed} 个。")
-        return True
 
     def open_browser(self, use_system_chrome):
         if self.storage_state_path:
@@ -545,7 +374,7 @@ class OceanEngineRPA:
         self.status(account_id, "执行中", "准备开始")
 
         with self.timed_step(account_id, "打开账户链接"):
-            self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=60_000)
+            self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=30_000)
 
         with self.timed_step(account_id, "等待页面加载/登录"):
             if self.all_videos:
@@ -583,11 +412,20 @@ class OceanEngineRPA:
         except Exception as exc:
             self.log(f"{account_id}：关页异常，批次结束时将统一清理。{exc}")
 
+    def record_error(self, account, exc, state):
+        if self.session:
+            self.session.outcome(account,state,self.pause,self.log)
+            try:
+                self.session.diag.capture(self.page,account,exc,state)
+            except Exception as error:
+                self.log(f"诊断记录失败 {error}")
+
     def record_pending(self, summary, account_id, exc):
         self.log(diagnostic(exc, account_id, "提交结果异常"))
         summary["pending"] = summary.get("pending", 0) + 1
         step = "已点击确定" if isinstance(exc, ClickedOnly) else "请查看调控记录"
-        self.status(account_id, "待核实", step, note=str(exc))
+        state = "部分完成" if "勿整户重试" in str(exc) and not re.search(r"处理 0 批|完成 0 批",str(exc)) else "待核实"
+        self.status(account_id, state, step, note=str(exc))
         self.log(f"{account_id}：{exc}。已排除在一键重试之外。")
 
     def run_boost_form(self, flow, account_id, budget, duration, allow_submit, enable_boost_strength, verify_history=False):
@@ -602,6 +440,13 @@ class OceanEngineRPA:
             item.click(timeout=5000)
             flow.form.wait_for(timeout=15000)
 
+        if self.session and self.session.resumed:
+            prior = self.session.data["batches"]
+            for b in prior:
+                if b["key"]["account"] == account_id:
+                    self.session.recover(flow.page,account_id,b["key"]["project"])
+                    self.status(account_id,"已完成","原批次已处理，跳过重复提交")
+                    return True
         with self.timed_step(account_id, f"按{self.spend_range}消耗降序添加最多 100 条视频"):
             selected = flow.add_top_videos()
         with self.timed_step(account_id, "填写并核对起量参数"):
@@ -609,6 +454,9 @@ class OceanEngineRPA:
         guard = flow.controls.budget_guard
         # 真实提交仍需保存任务标识，以防明确超限后补交时重复创建。
         key = capture_task(flow, account_id, selected) if allow_submit or verify_history else None
+        if self.session:
+            self.session.scan(account_id,"首个项目",[{1:selected}],budget)
+        after = attach(flow,self,key,selected) if allow_submit else None
         review = SubmissionReview(self, flow, key) if verify_history else guard
         try:
             if not flow.finish(account_id, selected, budget, duration, enable_boost_strength, allow_submit):
@@ -622,81 +470,14 @@ class OceanEngineRPA:
         except PendingSubmission:
             self.budget_guards.append(review)
             raise
+        except Exception as exc:
+            if after and any(b["key"]["account"] == account_id for b in self.session.data["batches"]):
+                raise PendingSubmission("点击后出现异常，禁止整户重试") from exc
+            raise
+        if after:
+            after(result)
         self.status(account_id, "已完成", "账户处理完成", note=result)
         self.log(f"{account_id}：{result}。")
-        return True
-
-    def process_roi_account(self, account_id, roi_value, allow_submit):
-        self.status(account_id, "执行中", "准备修改 ROI")
-
-        with self.timed_step(account_id, "打开账户链接"):
-            self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=60_000)
-
-        with self.timed_step(account_id, "等待页面加载/登录"):
-            self.open_and_wait_for_interactive_manage_page(account_id)
-
-        with self.timed_step(account_id, "打开 ROI 系数编辑"):
-            self.click_roi_edit_button(account_id)
-
-        with self.timed_step(account_id, f"填写 ROI 系数 {roi_value}"):
-            self.fill_roi_value(roi_value)
-
-        if allow_submit:
-            with self.timed_step(account_id, "点击确定"):
-                self.click_confirm_button()
-                self.wait_for_roi_submit_result()
-        else:
-            self.keep_browser_open = True
-            self.status(account_id, "已完成", "测试到 ROI 填表完成", note="未勾选提交，已保留浏览器窗口")
-            self.log(f"{account_id}：ROI 系数已填入但未提交；如需真实修改，请勾选提交开关后重新执行。")
-            return True
-
-        self.status(account_id, "已完成", "ROI 系数修改完成", note=f"ROI={roi_value}")
-        self.log(f"{account_id}：ROI 系数修改完成。")
-        return True
-
-    def process_delete_project_account(self, account_id, allow_confirm_delete):
-        self.status(account_id, "执行中", "准备删除项目")
-
-        with self.timed_step(account_id, "打开账户链接"):
-            self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=60_000)
-
-        with self.timed_step(account_id, "等待页面加载/登录"):
-            self.open_and_wait_for_interactive_manage_page(account_id)
-
-        with self.timed_step(account_id, "选中第一个项目"):
-            checkbox = self.find_first_project_checkbox()
-            if checkbox is None:
-                raise SkipAccount("当前账户没有可删除项目")
-            checkbox.scroll_into_view_if_needed(timeout=3_000)
-            if not self.is_checkbox_checked(checkbox):
-                checkbox.click(timeout=3_000, force=True)
-            self.wait_for_delete_project_button(timeout_ms=5_000)
-
-        with self.timed_step(account_id, "点击删除"):
-            delete_button = self.find_delete_project_button()
-            if delete_button is None:
-                raise RuntimeError("找不到项目列表上方的“删除”按钮")
-            if self.is_disabled_button(delete_button):
-                raise RuntimeError("“删除”按钮不可点击")
-            delete_button.click(timeout=3_000, force=True)
-            self.wait_for_delete_confirm_dialog(timeout_ms=8_000)
-
-        if not allow_confirm_delete:
-            self.keep_browser_open = True
-            self.status(account_id, "测试完成", "已到删除确认弹窗", note="未勾选确认删除，未点击最终确定")
-            self.log(f"{account_id}：测试模式已打开删除确认弹窗，未点击“确定”。")
-            return True
-
-        with self.timed_step(account_id, "确认删除项目"):
-            confirm_button = self.find_delete_confirm_button()
-            if confirm_button is None:
-                raise RuntimeError("找不到删除确认弹窗里的“确定”按钮")
-            confirm_button.click(timeout=3_000, force=True)
-            self.wait_for_delete_result()
-
-        self.status(account_id, "已完成", "项目删除完成", note="已确认删除")
-        self.log(f"{account_id}：项目删除完成。")
         return True
 
     def open_and_wait_for_manage_page(self, account_id):
@@ -706,7 +487,7 @@ class OceanEngineRPA:
             except TimeoutError:
                 if attempt == 1:
                     self.log(f"{account_id}：界面加载超过 20 秒，刷新后重试一次。")
-                    self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=60_000)
+                    self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=30_000)
                     continue
                 raise RuntimeError("界面加载超时")
         return False
@@ -719,7 +500,7 @@ class OceanEngineRPA:
             except TimeoutError:
                 if attempt == 1:
                     self.log(f"{account_id}：界面加载超过 20 秒，刷新后重试一次。")
-                    self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=60_000)
+                    self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=30_000)
                     continue
                 raise RuntimeError("界面加载超时")
 
@@ -731,11 +512,17 @@ class OceanEngineRPA:
         stable_started_at = None
         while time.time() < login_deadline:
             self.check_stop()
+            if self.page.is_closed():
+                raise RuntimeError("任务页已关闭")
             if recovery.poll() or self.close_activation_time_modal():
                 loading_started_at = None
                 stable_started_at = None
                 time.sleep(0.5)
                 continue
+            if self.page.url.startswith(MANAGE_URL_PREFIX.split("?")[0]):
+                verify_account(self.page.url, account_id)
+            if self.page.get_by_text(re.compile(r"^(无权访问该账户|暂无该账户权限|账户已被封禁|无权限访问该账户)$")).filter(visible=True).count():
+                raise RuntimeError("账户无权限或已停用，请检查登录账户")
             manage_loaded = self.is_manage_page_loaded()
             page_loading = self.is_page_still_loading()
             if manage_loaded and page_loading:
@@ -751,9 +538,9 @@ class OceanEngineRPA:
                 loading_started_at = None
                 if stable_started_at is None:
                     stable_started_at = time.time()
-                elif time.time() - stable_started_at >= 1:
+                elif time.time() - stable_started_at >= 0.4:
                     return
-            time.sleep(1)
+            time.sleep(.2 if manage_loaded else .5)
         raise RuntimeError("等待页面加载超时：5 分钟内没有进入投放管理页面")
 
     def wait_for_manage_page_ready(self, account_id, load_timeout_seconds=20):
@@ -764,11 +551,17 @@ class OceanEngineRPA:
         loading_started_at = None
         while time.time() < login_deadline:
             self.check_stop()
+            if self.page.is_closed():
+                raise RuntimeError("任务页已关闭")
             if recovery.poll() or self.close_activation_time_modal():
                 page_ready_at = None
                 loading_started_at = None
                 time.sleep(0.5)
                 continue
+            if self.page.url.startswith(MANAGE_URL_PREFIX.split("?")[0]):
+                verify_account(self.page.url, account_id)
+            if self.page.get_by_text(re.compile(r"^(无权访问该账户|暂无该账户权限|账户已被封禁|无权限访问该账户)$")).filter(visible=True).count():
+                raise RuntimeError("账户无权限或已停用，请检查登录账户")
             manage_loaded = self.is_manage_page_loaded()
             page_loading = self.is_page_still_loading()
             if manage_loaded and page_loading:
@@ -790,7 +583,7 @@ class OceanEngineRPA:
                     elif time.time() - page_ready_at >= 8:
                         self.close_activation_time_modal()
                         return False
-            time.sleep(1)
+            time.sleep(.2 if manage_loaded else .5)
         raise RuntimeError("等待页面加载超时：5 分钟内没有进入投放管理页面")
 
     def close_activation_time_modal(self):
@@ -1014,180 +807,6 @@ class OceanEngineRPA:
             )
         )
 
-    def find_first_project_checkbox(self):
-        script = """
-        () => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0
-              && rect.height > 0
-              && style.display !== 'none'
-              && style.visibility !== 'hidden'
-              && style.opacity !== '0';
-          };
-          const checkboxIn = root => {
-            const nodes = Array.from(root.querySelectorAll(
-              'input[type="checkbox"], [role="checkbox"], .ovui-checkbox, .oc-checkbox, [class*="checkbox"], [class*="Checkbox"]'
-            )).filter(visible);
-            for (const node of nodes) {
-              const clickable = node.closest('label, [role="checkbox"], .ovui-checkbox, .oc-checkbox, [class*="checkbox"], [class*="Checkbox"]') || node;
-              if (visible(clickable)) return clickable;
-            }
-            return null;
-          };
-          const rowSelectors = "[role='row'], tr, .arco-table-tr, .ovui-tr, [class*='table-row'], [class*='TableRow']";
-          const rows = Array.from(document.querySelectorAll(rowSelectors)).filter(visible);
-          const dataRows = rows
-            .map(row => ({ row, text: normalize(row.textContent), rect: row.getBoundingClientRect() }))
-            .filter(item => {
-              if (!item.text) return false;
-              if (item.text.includes('项目名称') && item.text.includes('投放设置')) return false;
-              return item.text.includes('ID:') || item.text.includes('预算') || item.text.includes('ROI系数') || item.text.includes('投放中');
-            })
-            .sort((a, b) => a.rect.top - b.rect.top);
-          for (const item of dataRows) {
-            const checkbox = checkboxIn(item.row);
-            if (checkbox) return checkbox;
-          }
-
-          const bodyCheckboxes = Array.from(document.querySelectorAll(
-            'input[type="checkbox"], [role="checkbox"], .ovui-checkbox, .oc-checkbox, [class*="checkbox"], [class*="Checkbox"]'
-          )).filter(visible).map(el => {
-            const clickable = el.closest('label, [role="checkbox"], .ovui-checkbox, .oc-checkbox, [class*="checkbox"], [class*="Checkbox"]') || el;
-            return { el: clickable, rect: clickable.getBoundingClientRect(), text: normalize(clickable.textContent) };
-          }).filter(item => item.rect.top > 280 && item.rect.left < 180)
-            .sort((a, b) => a.rect.top - b.rect.top);
-          return bodyCheckboxes.length ? bodyCheckboxes[0].el : null;
-        }
-        """
-        return self.page.evaluate_handle(script).as_element()
-
-    def is_checkbox_checked(self, element):
-        script = """
-        el => {
-          const root = el.closest('label, [role="checkbox"], .ovui-checkbox, .oc-checkbox, [class*="checkbox"], [class*="Checkbox"]') || el;
-          const input = root.querySelector('input[type="checkbox"]') || (root.matches('input[type="checkbox"]') ? root : null);
-          if (input) return !!input.checked;
-          const aria = String(root.getAttribute('aria-checked') || el.getAttribute('aria-checked') || '').toLowerCase();
-          if (aria === 'true') return true;
-          const cls = String(root.className || el.className || '').toLowerCase();
-          return cls.includes('checked') || cls.includes('selected') || cls.includes('active');
-        }
-        """
-        try:
-            return bool(element.evaluate(script))
-        except Exception:
-            return False
-
-    def wait_for_delete_project_button(self, timeout_ms):
-        deadline = time.time() + timeout_ms / 1000
-        while time.time() < deadline:
-            self.check_stop()
-            button = self.find_delete_project_button()
-            if button is not None and not self.is_disabled_button(button):
-                return button
-            time.sleep(0.2)
-        raise RuntimeError("选中项目后没有出现可点击的“删除”按钮")
-
-    def find_delete_project_button(self):
-        script = """
-        text => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-          };
-          const directButtons = Array.from(document.querySelectorAll('button, [role="button"], .oc-button, .ovui-button'))
-            .filter(visible)
-            .filter(el => normalize(el.textContent) === text)
-            .filter(visible);
-          if (directButtons.length) {
-            directButtons.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-            return directButtons[0];
-          }
-          const candidates = Array.from(document.querySelectorAll('span, div'))
-            .filter(visible)
-            .filter(el => normalize(el.textContent) === text)
-            .map(el => el.closest('button, [role="button"], .oc-button, .ovui-button'))
-            .filter(visible);
-          candidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-          return candidates[0] || null;
-        }
-        """
-        return self.page.evaluate_handle(script, "删除").as_element()
-
-    def wait_for_delete_confirm_dialog(self, timeout_ms):
-        deadline = time.time() + timeout_ms / 1000
-        while time.time() < deadline:
-            self.check_stop()
-            if self.has_delete_confirm_dialog():
-                return
-            time.sleep(0.2)
-        raise RuntimeError("点击删除后没有出现删除确认弹窗")
-
-    def has_delete_confirm_dialog(self):
-        script = """
-        () => {
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-          };
-          const scopes = Array.from(document.querySelectorAll('[role="dialog"], .ovui-modal, .oc-modal, .arco-modal, .ant-modal, [class*="modal"], [class*="Modal"]')).filter(visible);
-          return scopes.some(scope => {
-            const text = String(scope.innerText || scope.textContent || '');
-            return text.includes('确定要删除吗') || (text.includes('删除') && text.includes('不可恢复'));
-          });
-        }
-        """
-        try:
-            return bool(self.page.evaluate(script))
-        except Exception:
-            return False
-
-    def find_delete_confirm_button(self):
-        script = """
-        text => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-          };
-          const scopes = Array.from(document.querySelectorAll('[role="dialog"], .ovui-modal, .oc-modal, .arco-modal, .ant-modal, [class*="modal"], [class*="Modal"]')).filter(visible);
-          for (const scope of scopes) {
-            const scopeText = String(scope.innerText || scope.textContent || '');
-            if (!scopeText.includes('删除')) continue;
-            const buttons = Array.from(scope.querySelectorAll('button, [role="button"], .oc-button, .ovui-button')).filter(visible);
-            const button = buttons.reverse().find(el => normalize(el.textContent) === text);
-            if (button) return button;
-          }
-          return null;
-        }
-        """
-        return self.page.evaluate_handle(script, "确定").as_element()
-
-    def wait_for_delete_result(self):
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            self.check_stop()
-            visible_message = self.get_visible_submit_message()
-            if visible_message and ("失败" in visible_message or "错误" in visible_message):
-                raise RuntimeError(f"页面提示删除失败：{visible_message}")
-            if visible_message and "删除" in visible_message and ("成功" in visible_message or "已删除" in visible_message):
-                return
-            if not self.has_delete_confirm_dialog():
-                return
-            time.sleep(0.4)
-        raise RuntimeError("点击确定后 20 秒内没有确认到删除结果")
-
     def get_ad_switch_descriptors(self):
         script = """
         () => {
@@ -1217,7 +836,7 @@ class OceanEngineRPA:
               const knobRect = knob.getBoundingClientRect();
               return (knobRect.left + knobRect.right) / 2 > (rect.left + rect.right) / 2;
             }
-            return normalize(node.parentElement && node.parentElement.textContent).includes('投放中');
+            return null;
           };
           const selectors = "[role='row'], tr, .arco-table-tr, .ovui-tr, [class*='table-row'], [class*='tableRow']";
           const rows = Array.from(document.querySelectorAll(selectors)).filter(visible);
@@ -1231,7 +850,7 @@ class OceanEngineRPA:
             const sw = switchNodes.find(item => item.matches('.ovui-switch, [role="switch"], button[aria-checked]')) || switchNodes[0];
             if (!sw || seen.has(sw)) continue;
             if (text.includes('项目名称') && !text.includes('ID:')) continue;
-            if (!text.includes('ID:') && !text.includes('投放中') && !text.includes('暂停') && !text.includes('预算') && !text.includes('ROI系数')) continue;
+            if (!/ID\\s*[:：]\\s*\\d+/.test(text)) continue;
             seen.add(sw);
             result.push({enabled: enabled(sw), text: text.slice(0, 260)});
           }
@@ -1239,567 +858,6 @@ class OceanEngineRPA:
         }
         """
         return self.page.evaluate(script)
-
-    def get_ad_switch_handle(self, row_index):
-        script = """
-        rowIndex => {
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-          };
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const rows = Array.from(document.querySelectorAll("[role='row'], tr, .arco-table-tr, .ovui-tr, [class*='table-row'], [class*='tableRow']"))
-            .filter(visible);
-          const seen = new Set();
-          const matches = [];
-          for (const row of rows) {
-            const text = normalize(row.textContent);
-            const nodes = Array.from(row.querySelectorAll('.oc-switch, .ovui-switch, [role="switch"], button[aria-checked]')).filter(visible);
-            const sw = nodes.find(item => item.matches('.ovui-switch, [role="switch"], button[aria-checked]')) || nodes[0];
-            if (!sw || seen.has(sw)) continue;
-            if (text.includes('项目名称') && !text.includes('ID:')) continue;
-            if (!text.includes('ID:') && !text.includes('投放中') && !text.includes('暂停') && !text.includes('预算') && !text.includes('ROI系数')) continue;
-            seen.add(sw);
-            matches.push(sw);
-          }
-          const root = matches[rowIndex] || null;
-          if (!root) return null;
-          return root.querySelector('.ovui-switch, [role="switch"], button[aria-checked]') || root;
-        }
-        """
-        return self.page.evaluate_handle(script, row_index).as_element()
-
-    def click_ad_switch_at(self, row_index):
-        switch = self.get_ad_switch_handle(row_index)
-        if switch is None:
-            raise RuntimeError(f"找不到第 {row_index + 1} 个广告开关")
-        try:
-            switch.scroll_into_view_if_needed(timeout=3_000)
-        except Exception:
-            pass
-        try:
-            switch.click(timeout=3_000, force=True)
-        except Exception:
-            self.click_element_center_by_js(switch)
-        time.sleep(0.8)
-
-    def wait_for_ad_switch_state(self, row_index, expected_enabled):
-        deadline = time.time() + 8
-        while time.time() < deadline:
-            self.check_stop()
-            descriptors = self.get_ad_switch_descriptors()
-            if row_index < len(descriptors) and descriptors[row_index]["enabled"] == expected_enabled:
-                return
-            time.sleep(0.3)
-        raise RuntimeError(f"点击广告开关后未确认状态已变为{'开启' if expected_enabled else '暂停'}")
-
-    def click_roi_edit_button(self, account_id=""):
-        last_error = ""
-        for attempt in range(1, 7):
-            self.check_stop()
-            if self.wait_for_roi_editor_state(timeout_ms=300) in ("roi", "input"):
-                return
-            try:
-                self.close_active_dialog()
-            except Exception:
-                pass
-
-            candidates = self.find_roi_edit_candidates()
-            if not candidates:
-                last_error = "找不到 ROI 系数编辑按钮"
-            for index, candidate in enumerate(candidates[:8], 1):
-                self.check_stop()
-                try:
-                    self.click_roi_candidate(candidate, attempt, index)
-                    state = self.wait_for_roi_editor_state(timeout_ms=6_000)
-                    if state == "roi":
-                        return
-                    if state == "budget":
-                        self.log("检测到误打开“项目日预算”弹窗，已关闭并继续查找 ROI 编辑按钮。")
-                        self.close_active_dialog()
-                        last_error = "误打开项目日预算弹窗"
-                        continue
-                    if state == "input":
-                        return
-                    self.close_active_dialog()
-                    self.close_dropdowns()
-                except Exception as exc:
-                    last_error = str(exc).splitlines()[0]
-                    self.close_active_dialog()
-                    self.close_dropdowns()
-
-            try:
-                fallback = self.click_roi_edit_near_label_by_dom()
-                if fallback.get("clicked"):
-                    self.log(f"第 {attempt} 次改用 ROI 文本右侧图标兜底点击。")
-                    state = self.wait_for_roi_editor_state(timeout_ms=6_000)
-                    if state == "roi":
-                        return
-                    if state == "budget":
-                        self.log("兜底点击误打开“项目日预算”弹窗，已关闭并重试。")
-                        self.close_active_dialog()
-                        last_error = "兜底点击误打开项目日预算弹窗"
-                    elif state == "input":
-                        return
-                    else:
-                        last_error = f"兜底点击后未出现 ROI 输入框，页面状态：{state}"
-                        self.close_active_dialog()
-                        self.close_dropdowns()
-                else:
-                    last_error = fallback.get("reason") or last_error
-            except Exception as exc:
-                last_error = str(exc).splitlines()[0]
-                self.close_active_dialog()
-                self.close_dropdowns()
-            time.sleep(0.5)
-        self.save_roi_failure_diagnostics(account_id, last_error)
-        raise RuntimeError(f"点击 ROI 编辑后没有出现输入框；最后错误：{last_error}")
-
-    def click_roi_candidate(self, candidate, attempt, index):
-        try:
-            candidate.scroll_into_view_if_needed(timeout=1_500)
-            time.sleep(0.15)
-        except Exception as exc:
-            self.log(f"ROI 编辑按钮滚动失败，改用备用点击方式。原因：{str(exc).splitlines()[0]}")
-        if attempt == 1 and index == 1:
-            candidate.click(timeout=3_000)
-            return
-        if attempt <= 2:
-            candidate.click(timeout=3_000, force=True)
-            return
-        self.click_element_center_by_js(candidate)
-
-    def click_roi_edit_near_label_by_dom(self):
-        script = """
-        () => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const compact = value => normalize(value).replace(/\\s+/g, '');
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0
-              && rect.height > 0
-              && style.display !== 'none'
-              && style.visibility !== 'hidden'
-              && style.opacity !== '0';
-          };
-          const disabled = el => {
-            const target = el.closest('button, [role="button"]') || el;
-            const cls = String(target.className || el.className || '').toLowerCase();
-            const style = window.getComputedStyle(target);
-            return target.disabled === true
-              || target.getAttribute('aria-disabled') === 'true'
-              || cls.includes('disabled')
-              || cls.includes('is-disabled')
-              || style.cursor === 'not-allowed'
-              || style.pointerEvents === 'none';
-          };
-          const fireClick = el => {
-            const target = el.closest('button, [role="button"], .ml-2, iconpark-icon, [class*="edit"], [class*="Edit"]') || el;
-            if (!visible(target) || disabled(target)) return false;
-            target.scrollIntoView({ block: 'center', inline: 'center' });
-            const rect = target.getBoundingClientRect();
-            const x = rect.left + rect.width / 2;
-            const y = rect.top + rect.height / 2;
-            const hit = document.elementFromPoint(x, y) || target;
-            const options = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0 };
-            hit.dispatchEvent(new PointerEvent('pointerdown', options));
-            hit.dispatchEvent(new MouseEvent('mousedown', options));
-            hit.dispatchEvent(new PointerEvent('pointerup', options));
-            hit.dispatchEvent(new MouseEvent('mouseup', options));
-            hit.dispatchEvent(new MouseEvent('click', options));
-            if (typeof hit.click === 'function') hit.click();
-            if (hit !== target && typeof target.click === 'function') target.click();
-            return true;
-          };
-          const labelRects = [];
-          const pushLabel = (el, rect, text) => {
-            if (!el || !rect || rect.width <= 0 || rect.height <= 0) return;
-            const clean = compact(text || el.textContent || '');
-            if (!clean.includes('ROI系数') && !clean.includes('项目ROI')) return;
-            if (clean.includes('项目日预算') || clean.includes('预算方式')) return;
-            labelRects.push({ el, rect, text: clean });
-          };
-          Array.from(document.querySelectorAll('div, span, p, label, dt, dd'))
-            .filter(visible)
-            .forEach(el => {
-              const text = compact(el.textContent);
-              if ((text.includes('ROI系数') || text.includes('项目ROI')) && text.length <= 60) {
-                pushLabel(el, el.getBoundingClientRect(), text);
-              }
-            });
-          const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
-          let textNode;
-          while ((textNode = walker.nextNode())) {
-            const text = compact(textNode.nodeValue);
-            if (!text.includes('ROI系数') && !text.includes('项目ROI')) continue;
-            const rawText = String(textNode.nodeValue || '');
-            const match = rawText.match(/ROI\\s*系数|项目\\s*ROI/);
-            const range = document.createRange();
-            if (match) {
-              range.setStart(textNode, match.index);
-              range.setEnd(textNode, match.index + match[0].length);
-            } else {
-              range.selectNodeContents(textNode);
-            }
-            const rect = range.getBoundingClientRect();
-            range.detach();
-            pushLabel(textNode.parentElement, rect, text);
-          }
-          if (!labelRects.length) return { clicked: false, reason: '未找到 ROI 系数文本' };
-          const clickables = Array.from(document.querySelectorAll(
-            'button, [role="button"], iconpark-icon, .ml-2, .ml-2 svg, svg, i, [class*="edit"], [class*="Edit"]'
-          )).filter(el => visible(el) && !disabled(el));
-          const overlapY = (a, b, pad = 18) => a.bottom >= b.top - pad && a.top <= b.bottom + pad;
-          const score = (labelRect, rect) => {
-            const dy = Math.abs((rect.top + rect.bottom) / 2 - (labelRect.top + labelRect.bottom) / 2);
-            const dx = Math.abs(rect.left - labelRect.right);
-            return dy * 1000 + dx;
-          };
-          for (const label of labelRects.sort((a, b) => a.rect.top - b.rect.top)) {
-            const candidates = clickables
-              .map(el => ({ el, rect: el.getBoundingClientRect() }))
-              .filter(item =>
-                item.rect.left >= label.rect.left - 4
-                && item.rect.left <= label.rect.right + 180
-                && overlapY(item.rect, label.rect, 20)
-                && item.rect.width <= 80
-                && item.rect.height <= 80
-              )
-              .sort((a, b) => score(label.rect, a.rect) - score(label.rect, b.rect));
-            for (const item of candidates) {
-              if (fireClick(item.el)) {
-                return { clicked: true, reason: '', label: label.text };
-              }
-            }
-          }
-          return { clicked: false, reason: 'ROI 文本附近没有可点击编辑图标' };
-        }
-        """
-        result = self.page.evaluate(script)
-        return result if isinstance(result, dict) else {"clicked": False, "reason": "兜底点击没有返回结果"}
-
-    def save_roi_failure_diagnostics(self, account_id, reason):
-        if not account_id or self.page is None:
-            return
-        try:
-            logs_dir = APP_DIR / "logs"
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            safe_account = re.sub(r"[^0-9A-Za-z_-]+", "_", str(account_id))
-            html_path = logs_dir / f"roi_failed_{safe_account}.html"
-            png_path = logs_dir / f"roi_failed_{safe_account}.png"
-            html_path.write_text(self.page.content(), encoding="utf-8", errors="ignore")
-            self.page.screenshot(path=str(png_path), full_page=True)
-            self.log(f"{account_id}：已保存 ROI 失败诊断：{html_path.name}、{png_path.name}。原因：{reason}")
-        except Exception as exc:
-            self.log(f"{account_id}：保存 ROI 失败诊断失败：{str(exc).splitlines()[0]}")
-
-    def find_roi_edit_candidates(self):
-        script = """
-        () => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const compact = value => normalize(value).replace(/\\s+/g, '');
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0
-              && rect.height > 0
-              && style.display !== 'none'
-              && style.visibility !== 'hidden'
-              && style.opacity !== '0';
-          };
-          const disabled = el => {
-            const target = el.closest('button, [role="button"]') || el;
-            const cls = String(target.className || el.className || '').toLowerCase();
-            const style = window.getComputedStyle(target);
-            return target.disabled === true
-              || target.getAttribute('aria-disabled') === 'true'
-              || cls.includes('disabled')
-              || cls.includes('is-disabled')
-              || style.cursor === 'not-allowed'
-              || style.pointerEvents === 'none';
-          };
-          const clickables = selector => Array.from(document.querySelectorAll(selector)).filter(el => visible(el) && !disabled(el));
-          const result = [];
-          const push = el => {
-            if (!visible(el) || disabled(el)) return;
-            const target = el.closest('button, [role="button"], .ml-2, iconpark-icon, [class*="edit"], [class*="Edit"]') || el;
-            if (visible(target) && !disabled(target) && !result.includes(target)) result.push(target);
-          };
-          const isRoiLabel = el => {
-            if (!visible(el)) return false;
-            const text = compact(el.textContent);
-            if (!text.includes('ROI系数') && !text.includes('项目ROI')) return false;
-            if (text.includes('预算') || text.includes('项目日预算') || text.includes('元')) return false;
-            return text.length <= 40;
-          };
-          const labels = Array.from(document.querySelectorAll('div, span, p, label, dt, dd')).filter(isRoiLabel);
-          const labelRects = labels.map(el => ({ el, rect: el.getBoundingClientRect(), text: compact(el.textContent) }));
-          const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
-          let textNode;
-          while ((textNode = walker.nextNode())) {
-            const text = compact(textNode.nodeValue);
-            if (!text.includes('ROI系数') && !text.includes('项目ROI')) continue;
-            if (text.includes('项目日预算') || text.includes('预算方式')) continue;
-            const rawText = String(textNode.nodeValue || '');
-            const match = rawText.match(/ROI\\s*系数|项目\\s*ROI/);
-            const range = document.createRange();
-            if (match) {
-              range.setStart(textNode, match.index);
-              range.setEnd(textNode, match.index + match[0].length);
-            } else {
-              range.selectNodeContents(textNode);
-            }
-            const rect = range.getBoundingClientRect();
-            range.detach();
-            if (rect.width > 0 && rect.height > 0) {
-              labelRects.push({ el: textNode.parentElement, rect, text });
-            }
-            const parent = textNode.parentElement;
-            if (parent && isRoiLabel(parent) && !labels.includes(parent)) labels.push(parent);
-          }
-          const overlapY = (a, b, pad = 14) => a.bottom >= b.top - pad && a.top <= b.bottom + pad;
-          const scoreCandidate = (labelRect, rect) => {
-            const dy = Math.abs((rect.top + rect.bottom) / 2 - (labelRect.top + labelRect.bottom) / 2);
-            const dx = Math.max(0, rect.left - labelRect.right);
-            return dy * 1000 + dx;
-          };
-          for (const item of labelRects) {
-            const rect = item.rect;
-            const candidates = clickables('button, [role="button"], iconpark-icon, .ml-2, .ml-2 svg, svg, i, [class*="edit"], [class*="Edit"]')
-              .map(el => ({ el, rect: el.getBoundingClientRect() }))
-              .filter(item =>
-                item.rect.left >= rect.left - 4
-                && item.rect.left <= rect.right + 260
-                && overlapY(item.rect, rect, 18)
-                && item.rect.width <= 80
-                && item.rect.height <= 80
-              )
-              .sort((a, b) => scoreCandidate(rect, a.rect) - scoreCandidate(rect, b.rect));
-            if (candidates.length) {
-              candidates.forEach(item => push(item.el));
-            }
-          }
-          return result;
-        }
-        """
-        handle = self.page.evaluate_handle(script)
-        properties = handle.get_properties()
-        candidates = []
-        for key in sorted(properties, key=lambda value: int(value) if value.isdigit() else 9999):
-            element = properties[key].as_element()
-            if element is not None:
-                candidates.append(element)
-        return candidates
-
-    def wait_for_roi_input(self, timeout_ms):
-        if self.wait_for_roi_input_quiet(timeout_ms):
-            return
-        raise RuntimeError("点击 ROI 编辑后没有出现输入框")
-
-    def wait_for_roi_input_quiet(self, timeout_ms):
-        return self.wait_for_roi_editor_state(timeout_ms) in ("roi", "input")
-
-    def wait_for_roi_editor_state(self, timeout_ms):
-        deadline = time.time() + timeout_ms / 1000
-        last_state = "none"
-        while time.time() < deadline:
-            state = self.get_roi_editor_state()
-            if state in ("roi", "budget", "input"):
-                return state
-            last_state = state
-            time.sleep(0.2)
-        return last_state
-
-    def get_roi_editor_state(self):
-        script = """
-        () => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const compact = value => normalize(value).replace(/\\s+/g, '');
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0
-              && rect.height > 0
-              && style.display !== 'none'
-              && style.visibility !== 'hidden'
-              && style.opacity !== '0';
-          };
-          const scopes = Array.from(document.querySelectorAll(
-            '[role="dialog"], .ovui-modal, .oc-modal, .arco-modal, .ant-modal, .ovui-popover, .oc-popover, [class*="drawer"], [class*="Drawer"]'
-          )).filter(visible);
-          const activeScopes = scopes.length ? scopes : [document];
-          for (const scope of activeScopes) {
-            const text = compact(scope.innerText || scope.textContent || '');
-            const inputs = Array.from(scope.querySelectorAll('input, textarea')).filter(el => visible(el) && !el.disabled && !el.readOnly);
-            if (!inputs.length) continue;
-            if (
-              text.includes('修改项目预算')
-              || text.includes('项目日预算')
-              || text.includes('预算方式')
-              || (text.includes('预算') && text.includes('元') && !text.includes('ROI系数'))
-            ) {
-              return 'budget';
-            }
-            if (text.includes('ROI系数') || text.includes('项目ROI') || text.includes('ROI')) return 'roi';
-            if (scope !== document) return 'input';
-          }
-          return 'none';
-        }
-        """
-        try:
-            return self.page.evaluate(script)
-        except Exception:
-            return "none"
-
-    def find_roi_input(self):
-        script = """
-        () => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const compact = value => normalize(value).replace(/\\s+/g, '');
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0
-              && rect.height > 0
-              && style.display !== 'none'
-              && style.visibility !== 'hidden'
-              && style.opacity !== '0';
-          };
-          const scopes = Array.from(document.querySelectorAll('[role="dialog"], .ovui-modal, .oc-modal, .arco-modal, .ant-modal, .ovui-popover, .oc-popover, [class*="drawer"], [class*="Drawer"]'))
-            .filter(visible);
-          if (!scopes.length) scopes.push(document);
-          for (const scope of scopes) {
-            const text = compact(scope.innerText || scope.textContent || '');
-            if (
-              text.includes('修改项目预算')
-              || text.includes('项目日预算')
-              || text.includes('预算方式')
-              || (text.includes('预算') && text.includes('元') && !text.includes('ROI系数'))
-            ) {
-              continue;
-            }
-            const inputs = Array.from(scope.querySelectorAll('input, textarea')).filter(el => visible(el) && !el.disabled && !el.readOnly);
-            const placeholder = inputs.find(el => String(el.getAttribute('placeholder') || '').includes('请输入'));
-            if (placeholder) return placeholder;
-            if (inputs.length) return inputs[0];
-          }
-          return null;
-        }
-        """
-        return self.page.evaluate_handle(script).as_element()
-
-    def fill_roi_value(self, roi_value):
-        input_element = self.find_roi_input()
-        if input_element is None:
-            raise RuntimeError("找不到 ROI 系数输入框")
-        input_element.click()
-        input_element.fill(str(roi_value))
-        input_element.evaluate(
-            """
-            (el, value) => {
-              el.value = String(value);
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              el.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-            """,
-            str(roi_value),
-        )
-
-    def close_active_dialog(self):
-        script = """
-        () => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0
-              && rect.height > 0
-              && style.display !== 'none'
-              && style.visibility !== 'hidden'
-              && style.opacity !== '0';
-          };
-          const scopes = Array.from(document.querySelectorAll(
-            '[role="dialog"], .ovui-modal, .oc-modal, .arco-modal, .ant-modal, .ovui-popover, .oc-popover, [class*="drawer"], [class*="Drawer"]'
-          )).filter(visible);
-          for (const scope of scopes.reverse()) {
-            const close = Array.from(scope.querySelectorAll(
-              '[aria-label="Close"], [aria-label="close"], [aria-label="关闭"], [class*="close"], [class*="Close"], button, [role="button"], svg, i'
-            )).filter(visible).find(el => {
-              const text = normalize(el.textContent);
-              const cls = String(el.className || '');
-              const aria = String(el.getAttribute('aria-label') || '');
-              const rect = el.getBoundingClientRect();
-              const scopeRect = scope.getBoundingClientRect();
-              return text === '取消'
-                || text === '关闭'
-                || aria.toLowerCase().includes('close')
-                || aria.includes('关闭')
-                || cls.toLowerCase().includes('close')
-                || (rect.left > scopeRect.right - 90 && rect.top < scopeRect.top + 90);
-            });
-            if (close) {
-              close.click();
-              return true;
-            }
-          }
-          return false;
-        }
-        """
-        try:
-            closed = bool(self.page.evaluate(script))
-            if not closed:
-                self.page.keyboard.press("Escape")
-            time.sleep(0.2)
-            return closed
-        except Exception:
-            return False
-
-    def click_confirm_button(self):
-        script = """
-        text => {
-          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
-          const visible = el => {
-            if (!el || !el.getBoundingClientRect) return false;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-          };
-          const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .ovui-modal, .oc-modal, .arco-modal, .ant-modal')).filter(visible);
-          const scopes = dialogs.length ? dialogs : [document];
-          for (const scope of scopes) {
-            const buttons = Array.from(scope.querySelectorAll('button, [role="button"]')).reverse();
-            const button = buttons.find(el => normalize(el.textContent) === text && visible(el));
-            if (button) return button;
-          }
-          return null;
-        }
-        """
-        button = self.page.evaluate_handle(script, "确定").as_element()
-        if button is None:
-            raise RuntimeError("找不到“确定”按钮")
-        button.click(force=True)
-
-    def wait_for_roi_submit_result(self):
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            self.check_stop()
-            visible_message = self.get_visible_submit_message()
-            if visible_message and ("失败" in visible_message or "错误" in visible_message):
-                raise RuntimeError(f"页面提示修改失败：{visible_message}")
-            if visible_message and ("成功" in visible_message or "已保存" in visible_message):
-                return
-            if self.find_roi_input() is None:
-                return
-            time.sleep(0.4)
-        raise RuntimeError("点击确定后 15 秒内没有确认到 ROI 修改结果")
 
     def wait_for_submit_result(self, guard=None, *, reconcile=False):
         deadline = time.time() + (8 if reconcile else 30)
@@ -1856,31 +914,11 @@ class OceanEngineRPA:
         """
         return self.page.evaluate(script)
 
-    def close_dropdowns(self):
-        self.page.keyboard.press("Escape")
-        time.sleep(0.1)
-
-    def click_element_center_by_js(self, element):
-        element.evaluate(
-            """
-            el => {
-              const rect = el.getBoundingClientRect();
-              const x = rect.left + rect.width / 2;
-              const y = rect.top + rect.height / 2;
-              const target = document.elementFromPoint(x, y) || el;
-              const options = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0 };
-              target.dispatchEvent(new PointerEvent('pointerdown', options));
-              target.dispatchEvent(new MouseEvent('mousedown', options));
-              target.dispatchEvent(new PointerEvent('pointerup', options));
-              target.dispatchEvent(new MouseEvent('mouseup', options));
-              target.dispatchEvent(new MouseEvent('click', options));
-              if (typeof target.click === 'function') target.click();
-            }
-            """
-        )
-
     def check_stop(self):
-        if self.stop_event.is_set() or self.abort_requested:
+        while self.pause.is_set() and not self.stop_event.wait(.15):
+            if self.abort_requested:
+                break
+        if self.emergency.is_set() or self.stop_event.is_set() or self.abort_requested:
             raise RuntimeError("用户停止执行")
 
     def cleanup_browser(self):
@@ -1935,6 +973,7 @@ class App(DesktopView, ScheduleView):
         self.root = root
         self.ui_queue = queue.Queue()
         self.stop_event = threading.Event()
+        self.emergency_event = threading.Event()
         self.worker = None
         self.current_rpa = None
         self.current_rpas = []
@@ -1947,6 +986,8 @@ class App(DesktopView, ScheduleView):
         self.status_by_account = {}
         self.budget = StringVar(value=DEFAULT_BUDGET)
         self.duration = StringVar(value=DEFAULT_HOURS)
+        self.roi_submit = BooleanVar(value=False)
+        self.close_materials = BooleanVar(value=False)
         self.roi_value = StringVar(value="1.25")
         self.use_system_chrome = BooleanVar(value=False)
         self.allow_submit = BooleanVar(value=False)
@@ -1963,6 +1004,7 @@ class App(DesktopView, ScheduleView):
         self.confirm_delete_materials = BooleanVar(value=False)
         self.concurrency = StringVar(value="2")
         self.last_task_type = "material"
+        self.setup_tools(APP_DIR if getattr(sys,"frozen",False) else Path(os.getenv("JULIANG_TEST_HOME",APP_DIR)), APP_VERSION)
         self.setup_view(APP_VERSION)
         self.root.after(100, self.drain_queue)
 
@@ -1978,6 +1020,10 @@ class App(DesktopView, ScheduleView):
             messagebox.showwarning("刷新登录态", "请先输入一个账户 ID。")
             return
         self.stop_event.clear()
+        self.session = None
+        self.pause.clear()
+        self.received_summary = False
+        self.round_ids = []
         self.lock_inputs()
         self.is_running = True
         self._set_banner_style("running")
@@ -2003,26 +1049,21 @@ class App(DesktopView, ScheduleView):
         self.worker.start()
 
     def start_material(self):
-        self.last_task_type = "material"
         self.start(task_type="material")
 
     def start_roi(self):
-        self.last_task_type = "roi"
         self.start(task_type="roi")
 
     def start_controls(self):
         self.start(task_type="controls")
 
     def start_delete_projects(self):
-        self.last_task_type = "delete"
         self.start(task_type="delete")
 
     def start_ad_toggle(self):
-        self.last_task_type = "ad_toggle"
         self.start(task_type="ad_toggle")
 
     def start_select_materials(self):
-        self.last_task_type = "select_materials"
         self.start(task_type="select_materials")
 
     def start(self, task_type="material", manual_retry=False):
@@ -2051,10 +1092,10 @@ class App(DesktopView, ScheduleView):
                     f"将删除 {len(account_ids)} 个账户各自首个项目下全部分页中匹配的素材起量任务。\n"
                     f"范围：{mode}。\n{risk}删除不可恢复，确定继续吗？", default="no"):
                     return
-            self.last_task_type = "controls"
             self.append_log(f"调控任务 · {mode} · 各账户首个项目全部分页 · {'实际删除' if confirmed else '仅预览'}")
-        if task_type == "roi" and not self.roi_value.get().strip():
-            messagebox.showwarning("缺少 ROI 系数", "请先输入 ROI 系数。")
+        if task_type == "roi" and (not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", self.roi_value.get().strip())
+                                   or float(self.roi_value.get()) <= 0):
+            messagebox.showwarning("缺少 ROI 系数", "ROI 系数须为正数。")
             return
         if task_type == "ad_toggle" and self.ad_target_state.get() not in {"暂停", "开启"}:
             messagebox.showwarning("缺少目标状态", "请选择广告目标状态：暂停或开启。")
@@ -2070,14 +1111,20 @@ class App(DesktopView, ScheduleView):
                 "确认批量删除问题素材" if deleting else "批量勾选问题素材",
                 f"将处理 {len(account_ids)} 个账户，各账户当前列表首个项目的视频素材全部分页。\n"
                 + ("已勾选确认删除：将永久删除重复投放或审核不通过的素材，不可恢复。是否继续？"
-                   if deleting else "未勾选确认删除：只选中问题素材，不删除，保留页面。是否继续？"),
+                   if deleting else f"只选中问题素材，不删除。自动关页={self.close_materials.get()}。是否继续？"), default="no",
             ):
                 return
         if task_type == "material":
             try:
                 validate_values(self.budget.get().strip(), self.duration.get().strip())
                 plan = self.build_schedule_config()
+                self.limits()
+                if self.scan_only:
+                    self.all_videos.set(True)
+                    self.update_video_mode()
+                    self.allow_submit.set(False)
                 if manual_retry:
+                    plan.run_immediately = True
                     plan.repeat_enabled = False
                     plan.auto_retry_count = 0
             except ValueError as exc:
@@ -2089,17 +1136,18 @@ class App(DesktopView, ScheduleView):
                      f"将实际提交 {len(account_ids)} 个账户的起量任务，每个账户按{self.spend_range.get()}消耗降序选最多 100 条视频。\n")
             if self.allow_submit.get() and not messagebox.askyesno(
                 "确认提交",
+                ("继续原轮次，先核实未确认批次。\n" if self.resume_path else "") +
                 scope + plan.describe() + "。\n" +
                 ("定时循环会持续创建新任务，直到手动停止。\n" if plan.repeat_enabled else "") +
                 f"按账户表单填写起量预算或起量日预算 {self.budget.get()} 元（日预算按天计算），时长 {self.duration.get()} 小时，"
-                f"提高起量力度或放量探索：{'开启' if self.enable_boost_strength.get() else '关闭'}。\n如平台明确拒绝超限预算且后台核实无同名任务，将按上限补交一次。确定提交吗？",
+                f"提高起量力度或放量探索：{'开启' if self.enable_boost_strength.get() else '关闭'}。\n如平台明确拒绝超限预算且后台核实无同名任务，将按上限补交一次。确定提交吗？", default="no",
             ):
                 return
         if task_type == "delete":
             if self.allow_confirm_delete_project.get():
                 ok = messagebox.askyesno(
                     "确认删除项目",
-                    f"你已勾选允许最终确认删除项目。确定要批量删除 {len(account_ids)} 个账户中的项目吗？删除后不可恢复。",
+                    f"你已勾选允许最终确认删除项目。确定删除 {len(account_ids)} 个账户各自首个项目吗？删除后不可恢复。", default="no",
                 )
                 if not ok:
                     return
@@ -2111,10 +1159,10 @@ class App(DesktopView, ScheduleView):
                 if not ok:
                     return
         if task_type == "roi":
-            if self.allow_submit.get():
+            if self.roi_submit.get():
                 ok = messagebox.askyesno(
                     "确认修改 ROI",
-                    f"你已勾选允许提交，确定要批量修改 {len(account_ids)} 个账户的 ROI 系数为 {self.roi_value.get().strip()} 吗？",
+                    f"你已勾选允许提交，确定要批量修改 {len(account_ids)} 个账户的 ROI 系数为 {self.roi_value.get().strip()} 吗？", default="no",
                 )
                 if not ok:
                     return
@@ -2131,7 +1179,7 @@ class App(DesktopView, ScheduleView):
             if self.allow_ad_toggle.get():
                 ok = messagebox.askyesno(
                     "确认修改广告状态",
-                    f"你已勾选允许实际修改广告状态。确定要批量将 {len(account_ids)} 个账户的广告切换为“{target_state}”吗？",
+                    f"你已勾选允许实际修改广告状态。确定要批量将 {len(account_ids)} 个账户当前页的广告切换为“{target_state}”吗？", default="no",
                 )
                 if not ok:
                     return
@@ -2143,6 +1191,14 @@ class App(DesktopView, ScheduleView):
                 if not ok:
                     return
 
+        self.last_scan = self.scan_only
+        self.last_task_type = task_type
+        self.last_settings = self.snapshot_settings()
+        self.last_settings["confirm_tasks"] = confirmed
+        for flag in ("allow_submit","roi_submit","confirm_delete_materials","allow_confirm_delete_project","allow_ad_toggle","confirm_tasks"):
+            if flag != dict(material="allow_submit",roi="roi_submit",select_materials="confirm_delete_materials",
+                            delete="allow_confirm_delete_project",ad_toggle="allow_ad_toggle",controls="confirm_tasks")[task_type]:
+                self.last_settings[flag] = False
         self.rows.clear()
         self.account_starts.clear()
         self.failed_accounts = []
@@ -2158,12 +1214,19 @@ class App(DesktopView, ScheduleView):
         self.update_progress_text()
 
         self.stop_event.clear()
+        self.emergency_event.clear()
+        self.pause.clear()
+        self.session = None
         self.on_accounts_modified()
         self.begin_session(task_type, plan, concurrency, mode, confirmed)
 
     def dispatch(self, account_ids, task_type, concurrency, mode, confirmed):
         rpa = OceanEngineRPA(self.ui_queue, self.stop_event)
         self.current_rpa = rpa
+        rpa.close_materials = self.close_materials.get()
+        rpa.emergency = self.emergency_event
+        rpa.pause, rpa.adaptive = self.pause, self.adaptive.get()
+        rpa.session = self.session
         if task_type == "material":
             rpa.spend_range = self.spend_range.get()
             rpa.all_videos = self.all_videos.get()
@@ -2191,7 +1254,7 @@ class App(DesktopView, ScheduleView):
                 account_ids,
                 self.roi_value.get().strip(),
                 self.use_system_chrome.get(),
-                self.allow_submit.get(),
+                self.roi_submit.get(),
             )
         if task_type == "delete":
             target = rpa.run_delete_projects
@@ -2221,94 +1284,13 @@ class App(DesktopView, ScheduleView):
             self.current_rpas = [rpa]
             self.worker = threading.Thread(target=target, args=args, daemon=True)
         self.worker.start()
+        for var in (self.allow_submit, self.roi_submit, self.confirm_delete_materials,
+                    self.allow_ad_toggle, self.allow_confirm_delete_project):
+            if not self.plan or not (self.plan.repeat_enabled or self.plan.auto_retry_count):
+                var.set(False)
 
     def run_parallel_task(self, task_type, account_ids, args, concurrency, use_system_chrome):
-        """先从持久化登录资料导出登录态，再用独立 Context 并发处理账户。"""
-        import tempfile
-        storage_path = Path(tempfile.gettempdir()) / f"oceanengine_rpa_state_{os.getpid()}.json"
-        master = OceanEngineRPA(self.ui_queue, self.stop_event, total_accounts=len(account_ids))
-        master.close_boost_pages = task_type == "controls" or (task_type == "material" and self.current_rpa.auto_close)
-        self.current_rpas = [master]
-        summaries = []
-        try:
-            master.open_browser(use_system_chrome)
-            first_account = account_ids[0]
-            master.page.goto(f"{MANAGE_URL_PREFIX}{first_account}", wait_until="domcontentloaded", timeout=60_000)
-            master.open_and_wait_for_interactive_manage_page(first_account)
-            master.context.storage_state(path=str(storage_path))
-            master.cleanup_browser()
-
-            chunk_size = max(1, (len(account_ids) + concurrency - 1) // concurrency)
-            chunks = [account_ids[i:i + chunk_size] for i in range(0, len(account_ids), chunk_size)]
-            threads = []
-            worker_summaries = queue.Queue()
-
-            def worker_entry(worker_rpa, worker_chunk, worker_args):
-                try:
-                    worker_summaries.put(
-                        worker_rpa.run_worker(task_type, worker_chunk, worker_args, use_system_chrome)
-                    )
-                except Exception as exc:
-                    for index, account_id in enumerate(worker_chunk, 1):
-                        worker_rpa.active_seq = worker_rpa.sequence_offset + index
-                        worker_rpa.status(account_id, "已停止" if self.stop_event.is_set() else "失败",
-                                          "并发浏览器启动失败", note=str(exc).splitlines()[0])
-                    stopped = self.stop_event.is_set()
-                    worker_summaries.put({"fail": 0 if stopped else len(worker_chunk),
-                        "stopped": len(worker_chunk) if stopped else 0,
-                        "failed_accounts": [] if stopped else worker_chunk})
-                finally:
-                    worker_rpa.cleanup_browser()
-
-            for worker_index, chunk in enumerate(chunks):
-                offset = worker_index * chunk_size
-                worker_rpa = OceanEngineRPA(
-                    self.ui_queue,
-                    self.stop_event,
-                    storage_state_path=str(storage_path),
-                    sequence_offset=offset,
-                    total_accounts=len(account_ids),
-                )
-                if task_type == "material":
-                    worker_rpa.spend_range = self.current_rpa.spend_range
-                    worker_rpa.all_videos = self.current_rpa.all_videos
-                    worker_rpa.auto_close = self.current_rpa.auto_close
-                self.current_rpas.append(worker_rpa)
-                worker = threading.Thread(
-                    target=worker_entry,
-                    args=(worker_rpa, chunk, self.parallel_task_args(task_type, args)),
-                    daemon=True,
-                )
-                threads.append(worker)
-                worker.start()
-            summaries = [worker_summaries.get() for _ in threads]
-            summary = {"success": 0, "skip": 0, "fail": 0, "stopped": 0, "failed_accounts": [], "skipped_accounts": []}
-            for item in summaries:
-                summary["pending"] = summary.get("pending", 0) + item.get("pending", 0)
-                for key in ("success", "skip", "fail", "stopped"):
-                    summary[key] += item.get(key, 0)
-                summary["failed_accounts"].extend(item.get("failed_accounts", []))
-                summary["skipped_accounts"].extend(item.get("skipped_accounts", []))
-            self.ui_queue.put(("summary", summary))
-            self.append_parallel_log(summary)
-            try:
-                storage_path.unlink(missing_ok=True)
-            except OSError:
-                self.ui_queue.put(("log", "临时登录文件暂时无法清理，关窗后重试。"))
-            for worker in threads:
-                worker.join()
-        except Exception:
-            self.ui_queue.put(("log", "并发执行异常：\n" + traceback.format_exc()))
-        finally:
-            master.keep_browser_open = master.context is not None
-            master.cleanup_browser()
-            try:
-                if storage_path.exists():
-                    storage_path.unlink()
-            except OSError:
-                pass
-            self.current_rpas = []
-            self.ui_queue.put(("finished", None))
+        parallel(self, task_type, account_ids, args, concurrency, use_system_chrome, OceanEngineRPA)
 
     def parallel_task_args(self, task_type, args):
         if task_type == "controls":
@@ -2330,8 +1312,19 @@ class App(DesktopView, ScheduleView):
             f"成功 {summary['success']} 个，跳过 {summary['skip']} 个，失败 {summary['fail']} 个"
             + (f"，待核实 {summary['pending']} 个。" if summary.get("pending") else "。")))
 
+    def emergency_stop(self):
+        self.emergency_event.set()
+        self.stop_event.set()
+        self.pause.clear()
+        self.stop()
+        self.append_log("紧急停止已生效，禁止后续确认。已发出的请求无法撤销。")
+
     def stop(self):
         self.stop_event.set()
+        self.pause.clear()
+        if self.emergency_event.is_set():
+            self.emergency.config(state="disabled")
+        self.pause_button.config(state="disabled",text="暂停")
         if self.is_loop_waiting:
             self.end_session()
             self.append_log("已取消定时等待。")
@@ -2377,6 +1370,10 @@ class App(DesktopView, ScheduleView):
         if refresh is not None:
             self.render_queue(current_account=refresh)
         self.refresh_elapsed()
+        if self.pause.is_set():
+            self.show_pause()
+        if self.is_running:
+            self.refresh_metrics()
         self.root.after(100 if self.ui_queue.empty() else 5, self.drain_queue)
 
     @staticmethod
@@ -2429,7 +1426,7 @@ class App(DesktopView, ScheduleView):
             ),
         )
         tag = {"已完成":"success", "测试完成":"success", "执行中":"running", "待核实":"retrying",
-               "失败":"fail", "已跳过":"skip", "已停止":"stopped"}.get(status, "pending")
+               "失败":"fail", "已跳过":"skip", "已停止":"stopped","已取消":"stopped","部分完成":"retrying"}.get(status, "pending")
         self.tree.item(row_id, tags=(tag,))
         self.tree.see(row_id)
         if redraw:
@@ -2457,12 +1454,13 @@ class App(DesktopView, ScheduleView):
 
     def update_progress_text(self, current_seq=None, total=None):
         total_count = total or len(self.account_ids)
-        done_count = sum(1 for status in self.status_by_account.values() if status in {"测试完成", "已完成", "已跳过", "失败", "已停止", "待核实"})
+        done_count = sum(1 for status in self.status_by_account.values() if status in {"测试完成", "已完成", "已跳过", "失败", "已停止", "已取消", "部分完成", "待核实"})
         success_count = sum(1 for status in self.status_by_account.values() if status in {"测试完成", "已完成"})
         skip_count = sum(1 for status in self.status_by_account.values() if status == "已跳过")
         fail_count = sum(1 for status in self.status_by_account.values() if status == "失败")
         current = current_seq or min(done_count + 1, total_count) if total_count else 0
         pending_count = list(self.status_by_account.values()).count("待核实")
+        partial = list(self.status_by_account.values()).count("部分完成")
         self.kpi_total_var.set(str(total_count))
         self.kpi_success_var.set(str(success_count))
         self.kpi_skip_var.set(str(skip_count))
@@ -2471,6 +1469,7 @@ class App(DesktopView, ScheduleView):
         self.progress_text.set(
             f"账户 {current}/{total_count}，已完成 {done_count}/{total_count}，"
             f"成功 {success_count}，跳过 {skip_count}，失败 {fail_count}"
+            + (f"，部分完成 {partial}" if partial else "")
             + (f"，待核实 {pending_count}" if pending_count else "")
         )
 
@@ -2487,7 +1486,7 @@ class App(DesktopView, ScheduleView):
             elif status == "已跳过":
                 marker = "-"
                 tag = "skip"
-            elif status == "待核实":
+            elif status in ("待核实","部分完成","已停止","已取消"):
                 marker = "?"
                 tag = "fail"
             elif status == "失败":
@@ -2505,20 +1504,30 @@ class App(DesktopView, ScheduleView):
         targets = set(self.failed_accounts) | set(self.skipped_accounts)
         ordered = [account_id for account_id in self.account_ids if account_id in targets]
         extras = [account_id for account_id in self.failed_accounts + self.skipped_accounts if account_id not in ordered]
-        return list(dict.fromkeys(ordered + extras))
+        return [a for a in dict.fromkeys(ordered + extras)
+                if self.status_by_account.get(a) in ("失败", "已跳过")]
 
     def retry_failed_or_skipped(self):
-        if self.worker and self.worker.is_alive():
+        if self.is_loop_waiting or (self.worker and self.worker.is_alive()):
             messagebox.showinfo("正在执行", "当前已有任务在执行。")
             return
         retry_accounts = self.get_failed_or_skipped_accounts()
         if not retry_accounts:
             messagebox.showinfo("没有可重试账号", "当前没有可重试的跳过或失败账号。")
             return
+        if hasattr(self, "last_settings"):
+            self.apply_settings(self.last_settings)
         self.ids_text.delete("1.0", END)
         self.ids_text.insert("1.0", "\n".join(retry_accounts))
         self.on_accounts_modified()
-        self.start(task_type=self.last_task_type, manual_retry=True)
+        self.scan_only = getattr(self, "last_scan",False)
+        try:
+            self.start(task_type=self.last_task_type, manual_retry=True)
+        finally:
+            self.scan_only = False
+            from console_tools import DANGEROUS
+            for flag in DANGEROUS:
+                getattr(self,flag).set(False)
 
     def export_failed_or_skipped(self):
         export_accounts = self.get_failed_or_skipped_accounts()
@@ -2536,60 +1545,6 @@ class App(DesktopView, ScheduleView):
             return
         Path(path).write_text("\n".join(export_accounts), encoding="utf-8")
         self.append_log(f"已导出跳过及失败账号：{path}")
-
-    def retry_failed(self):
-        if self.worker and self.worker.is_alive():
-            messagebox.showinfo("正在执行", "当前已有任务在执行。")
-            return
-        if not self.failed_accounts:
-            messagebox.showinfo("没有失败账号", "当前没有可重试的失败账号。")
-            return
-        self.ids_text.delete("1.0", END)
-        self.ids_text.insert("1.0", "\n".join(self.failed_accounts))
-        self.start(task_type=self.last_task_type, manual_retry=True)
-
-    def retry_skipped(self):
-        if self.worker and self.worker.is_alive():
-            messagebox.showinfo("正在执行", "当前已有任务在执行。")
-            return
-        if not self.skipped_accounts:
-            messagebox.showinfo("没有跳过账号", "当前没有可重试的跳过账号。")
-            return
-        self.ids_text.delete("1.0", END)
-        self.ids_text.insert("1.0", "\n".join(self.skipped_accounts))
-        self.start(task_type=self.last_task_type, manual_retry=True)
-
-    def export_failed(self):
-        if not self.failed_accounts:
-            messagebox.showinfo("没有失败账号", "当前没有可导出的失败账号。")
-            return
-        default_name = f"失败账号_{time.strftime('%Y%m%d_%H%M%S')}.txt"
-        path = filedialog.asksaveasfilename(
-            title="导出失败账号",
-            defaultextension=".txt",
-            initialfile=default_name,
-            filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")],
-        )
-        if not path:
-            return
-        Path(path).write_text("\n".join(self.failed_accounts), encoding="utf-8")
-        self.append_log(f"已导出失败账号：{path}")
-
-    def export_skipped(self):
-        if not self.skipped_accounts:
-            messagebox.showinfo("没有跳过账号", "当前没有可导出的跳过账号。")
-            return
-        default_name = f"跳过账号_{time.strftime('%Y%m%d_%H%M%S')}.txt"
-        path = filedialog.asksaveasfilename(
-            title="导出跳过账号",
-            defaultextension=".txt",
-            initialfile=default_name,
-            filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")],
-        )
-        if not path:
-            return
-        Path(path).write_text("\n".join(self.skipped_accounts), encoding="utf-8")
-        self.append_log(f"已导出跳过账号：{path}")
 
     def export_log(self):
         path = filedialog.asksaveasfilename(
@@ -2639,13 +1594,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-
-
-
-
-
-
-

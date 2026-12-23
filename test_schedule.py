@@ -138,16 +138,26 @@ class DesktopScheduleTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             path = Path(folder,"accounts.csv")
             path.write_text("ID\n123,456\n123",encoding="utf-8-sig")
-            with patch("desktop_view.filedialog.askopenfilename", return_value=str(path)):
+            with patch("desktop_view.filedialog.askopenfilename", return_value=str(path)), \
+                    patch("account_import.messagebox.askyesno",return_value=True) as preview:
                 self.ui.import_accounts_from_file()
+                preview.assert_called_once()
         self.assertEqual(self.ui.ids_text.get("1.0","end-1c"), "123\n456")
         self.ui.clear_accounts()
         self.assertIn("0 个",self.ui.account_count_text.get())
+
+    def test_retry_requires_final_failure(self):
+        ui=self.ui
+        ui.account_ids=["123","456","789"]
+        ui.failed_accounts=ui.account_ids.copy()
+        ui.status_by_account.update({"123":"部分完成","456":"待核实"})
+        self.assertEqual(ui.get_failed_or_skipped_accounts(),[])
 
     def test_manual_retry_once(self):
         ui=self.ui
         ui.account_ids=["123"]
         ui.failed_accounts=["123"]
+        ui.status_by_account["123"]="失败"
         ui.retry_failed_or_skipped()
         self.assertFalse(ui.plan.repeat_enabled)
         self.finish({"123":"已完成"})
