@@ -36,7 +36,7 @@ from material_selection import MaterialSelector
 
 
 from run_history import Round, attach
-APP_VERSION = "V2.9.2"
+APP_VERSION = "V2.10.0"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
@@ -974,6 +974,7 @@ class App(DesktopView, ScheduleView):
         self.ui_queue = queue.Queue()
         self.stop_event = threading.Event()
         self.emergency_event = threading.Event()
+        self.batch_run = self.batch_draft = self.last_groups = None
         self.worker = None
         self.current_rpa = None
         self.current_rpas = []
@@ -1047,6 +1048,12 @@ class App(DesktopView, ScheduleView):
                 rpa.emit("finished", None)
         self.worker = threading.Thread(target=refresh, daemon=True)
         self.worker.start()
+
+    def open_batches(self, groups=None):
+        if self.is_running or self.is_loop_waiting or (self.worker and self.worker.is_alive()):
+            return
+        from batch_editor import BatchEditor
+        return BatchEditor(self, groups)
 
     def start_material(self):
         self.start(task_type="material")
@@ -1191,6 +1198,7 @@ class App(DesktopView, ScheduleView):
                 if not ok:
                     return
 
+        self.last_groups = None
         self.last_scan = self.scan_only
         self.last_task_type = task_type
         self.last_settings = self.snapshot_settings()
@@ -1199,6 +1207,10 @@ class App(DesktopView, ScheduleView):
             if flag != dict(material="allow_submit",roi="roi_submit",select_materials="confirm_delete_materials",
                             delete="allow_confirm_delete_project",ad_toggle="allow_ad_toggle",controls="confirm_tasks")[task_type]:
                 self.last_settings[flag] = False
+        self.reset_accounts(account_ids)
+        self.begin_session(task_type, plan, concurrency, mode, confirmed)
+
+    def reset_accounts(self, account_ids):
         self.rows.clear()
         self.account_starts.clear()
         self.failed_accounts = []
@@ -1218,49 +1230,52 @@ class App(DesktopView, ScheduleView):
         self.pause.clear()
         self.session = None
         self.on_accounts_modified()
-        self.begin_session(task_type, plan, concurrency, mode, confirmed)
 
     def dispatch(self, account_ids, task_type, concurrency, mode, confirmed):
         rpa = OceanEngineRPA(self.ui_queue, self.stop_event)
         self.current_rpa = rpa
+        snapshot = self.session.data["settings"] if self.batch_run else None
+        def setting(name):
+            return snapshot[name] if snapshot is not None else getattr(self,name).get()
+        submit = self.batch_run.submit if self.batch_run else self.allow_submit.get()
         rpa.close_materials = self.close_materials.get()
         rpa.emergency = self.emergency_event
-        rpa.pause, rpa.adaptive = self.pause, self.adaptive.get()
+        rpa.pause, rpa.adaptive = self.pause, setting('adaptive')
         rpa.session = self.session
         if task_type == "material":
-            rpa.spend_range = self.spend_range.get()
-            rpa.all_videos = self.all_videos.get()
-            rpa.auto_close = self.auto_close.get()
+            rpa.spend_range = setting('spend_range')
+            rpa.all_videos = setting('all_videos')
+            rpa.auto_close = setting('auto_close')
             self.append_log(f"起量设置：{'全项目视频，每批独立预算' if rpa.all_videos else rpa.spend_range}，自动关页={rpa.auto_close}，"
-                            f"提交={self.allow_submit.get()}，核验={self.verify_history.get()}")
+                            f"提交={submit}，核验={setting('verify_history')}")
         self.current_rpas = []
         self.parallel_summaries = []
         target = rpa.run
         args = (
             account_ids,
-            self.budget.get().strip(),
-            self.duration.get().strip(),
-            self.use_system_chrome.get(),
-            self.allow_submit.get(),
-            self.enable_boost_strength.get(),
-            self.verify_history.get(),
+            setting('budget').strip(),
+            setting('duration').strip(),
+            setting('use_system_chrome'),
+            submit,
+            setting('enable_boost_strength'),
+            setting('verify_history'),
         )
         if task_type == "controls":
             target = run_controls
-            args = (rpa, account_ids, self.use_system_chrome.get(), mode, confirmed)
+            args = (rpa, account_ids, setting('use_system_chrome'), mode, confirmed)
         if task_type == "roi":
             target = rpa.run_roi
             args = (
                 account_ids,
                 self.roi_value.get().strip(),
-                self.use_system_chrome.get(),
+                setting('use_system_chrome'),
                 self.roi_submit.get(),
             )
         if task_type == "delete":
             target = rpa.run_delete_projects
             args = (
                 account_ids,
-                self.use_system_chrome.get(),
+                setting('use_system_chrome'),
                 self.allow_confirm_delete_project.get(),
             )
         if task_type == "ad_toggle":
@@ -1268,16 +1283,16 @@ class App(DesktopView, ScheduleView):
             args = (
                 account_ids,
                 self.ad_target_state.get(),
-                self.use_system_chrome.get(),
+                setting('use_system_chrome'),
                 self.allow_ad_toggle.get(),
             )
         if task_type == "select_materials":
             target = rpa.run_select_materials
-            args = (account_ids, self.use_system_chrome.get(), self.confirm_delete_materials.get())
+            args = (account_ids, setting('use_system_chrome'), self.confirm_delete_materials.get())
         if concurrency > 1:
             self.worker = threading.Thread(
                 target=self.run_parallel_task,
-                args=(task_type, account_ids, args, concurrency, self.use_system_chrome.get()),
+                args=(task_type, account_ids, args, concurrency, setting('use_system_chrome')),
                 daemon=True,
             )
         else:
@@ -1392,6 +1407,9 @@ class App(DesktopView, ScheduleView):
 
     def update_status(self, payload, *, redraw=True):
         account_id = payload["account_id"]
+        if self.batch_run:
+            label = self.batch_run.labels[account_id]
+            payload = dict(payload, note=f"{label}  {payload.get('note', '')}")
         row_id = self.rows.get(account_id)
         seq = self.get_account_seq(account_id) or payload.get("seq")
         if not row_id:
@@ -1514,6 +1532,10 @@ class App(DesktopView, ScheduleView):
         retry_accounts = self.get_failed_or_skipped_accounts()
         if not retry_accounts:
             messagebox.showinfo("没有可重试账号", "当前没有可重试的跳过或失败账号。")
+            return
+        if self.last_groups:
+            from account_batches import retry_groups
+            self.open_batches(retry_groups(self.last_groups, retry_accounts))
             return
         if hasattr(self, "last_settings"):
             self.apply_settings(self.last_settings)

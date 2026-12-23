@@ -27,11 +27,13 @@ class TaskPanel:
             padx=p(6),
             pady=p(2),
         ).pack(side=LEFT, padx=(p(8), p(8)))
-        ttk.Button(ids_header, text="清空", style="Small.TButton", command=self.clear_accounts).pack(side=RIGHT)
-        ttk.Button(ids_header, text="导入文件", style="Small.TButton", command=self.import_accounts_from_file).pack(
+        ttk.Button(ids_header, text="清空", width=4, style="Small.TButton", command=self.clear_accounts).pack(side=RIGHT)
+        ttk.Button(ids_header, text="导入文件", width=7, style="Small.TButton", command=self.import_accounts_from_file).pack(
             side=RIGHT, padx=(0, p(6))
         )
 
+        ttk.Button(ids_header, text="分批起量", style="Small.TButton", width=7,
+                   command=self.open_batches).pack(side=RIGHT,padx=(0,p(5)))
         ids_wrap = Frame(ids_body, bg=PALETTE["border_strong"], bd=0)
         ids_wrap.pack(fill=X)
         ids_inner = Frame(ids_wrap, bg="#ffffff")

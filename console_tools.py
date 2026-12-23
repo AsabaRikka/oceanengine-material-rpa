@@ -214,6 +214,9 @@ class ConsoleTools:
             self.metrics_var.set("当前任务 · " + self.session.mode)
             return
         count,videos,budget=self.session.metrics()
+        if self.batch_run:
+            a,b,c = self.batch_run.totals
+            count,videos,budget = count+a,videos+b,budget+c
         finished=sum(s not in ("等待中","执行中") for s in self.status_by_account.values())
         rate=(now-self.started_at)/finished if finished else 0
         eta=self.format_elapsed(rate*(len(self.account_ids)-finished)) if rate else "—"

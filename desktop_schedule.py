@@ -87,7 +87,16 @@ class ScheduleView:
         self.retry_failed_button.config(state="disabled")
         self.export_failed_button.config(state="disabled")
 
+    def acquire_run_lock(self):
+        if not self.run_lock:
+            import msvcrt
+            self.local.mkdir(exist_ok=True,parents=True)
+            self.run_lock = (self.local/"active.lock").open("a+b")
+            msvcrt.locking(self.run_lock.fileno(),msvcrt.LK_NBLCK,1)
+
     def end_session(self):
+        if self.batch_run:
+            self.batch_run.close()
         if self.timer is not None:
             self.root.after_cancel(self.timer)
             self.timer = None
@@ -227,11 +236,8 @@ class ScheduleView:
                         "ad_toggle":"allow_ad_toggle"}[kind]
                 mode = "扫描" if self.last_scan else "提交" if self.last_settings[flag] else "预览"
                 values = self.snapshot_settings(True)
-                if mode=="提交" and not self.run_lock:
-                    import msvcrt
-                    self.local.mkdir(exist_ok=True,parents=True)
-                    self.run_lock = (self.local/"active.lock").open("a+b")
-                    msvcrt.locking(self.run_lock.fileno(),msvcrt.LK_NBLCK,1)
+                if mode=="提交":
+                    self.acquire_run_lock()
                 self.session = Round(self.local,ids,values,self.limits(),kind,mode,self.resume_path)
                 self.session.diag = self.diag
                 self.started_at = time.monotonic()
@@ -251,11 +257,14 @@ class ScheduleView:
         if self.session:
             try:
                 self.session.end({a:self.status_by_account[a] for a in self.session.data["ids"] if a in self.status_by_account})
-                self.diag.summary(self.session.path.stem,self.status_by_account)
+                self.diag.summary(self.session.path.stem,self.session.data["states"])
                 self.refresh_metrics(True)
             except OSError as exc:
                 self.append_log(f"保存历史失败，停止后续轮次 {exc}")
                 self.stop_event.set()
+        if self.batch_run:
+            self.batch_run.finished()
+            return
         if not self.plan or self.stop_event.is_set() or not self.received_summary:
             self.end_session()
             return

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 VERSION = re.search(r'^APP_VERSION = "V([0-9.]+)"',
                     (ROOT/"oceanengine_rpa_desktop.py").read_text(encoding="utf8"),re.M)[1]
 NAME = "OceanEngineMaterialRPA-v"+VERSION
-MODULES = """account_import all_videos boost_dates boost_flow boost_form boost_result browser_review
+MODULES = """account_import account_batches batch_editor all_videos boost_dates boost_flow boost_form boost_result browser_review
 budget_limit console_tools control_tasks dashboard desktop_schedule desktop_view diagnostics error_log
 lan_update login_recovery material_selection project_ops run_history schedule_manager task_panel ui_theme
 windows_tray work_pool""".split()
@@ -65,7 +65,7 @@ def build():
     doc=Path("docs")/f"V{VERSION}使用说明.md"
     sources=[Path(m+".py") for m in MODULES+["build_release","package_local","publish_release",
              "update_server","stress_videos","oceanengine_rpa_desktop","oceanengine_rpa_desktop_win10"]]
-    sources += [Path(x+".py") for x in """test_advisor_guide test_all_videos test_boost_flow test_boost_options test_boost_paging test_boost_result test_boost_review test_budget_limit test_control_tasks test_lan_update test_runtime_delta test_local_release test_login_recovery test_material_selection test_schedule""".split()]
+    sources += [Path(x+".py") for x in """test_account_batches test_advisor_guide test_all_videos test_boost_flow test_boost_options test_boost_paging test_boost_result test_boost_review test_budget_limit test_control_tasks test_lan_update test_runtime_delta test_local_release test_login_recovery test_material_selection test_schedule""".split()]
     sources += [doc,Path("docs/LAN发布说明.md"),Path("OceanEngineMaterialRPA-release.spec"),Path("启动素材起量RPA.bat")]
     snapshot={f:f.read_bytes() for f in sources}
     for f,content in snapshot.items():
