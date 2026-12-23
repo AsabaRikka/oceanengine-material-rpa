@@ -127,7 +127,7 @@ class TaskPanel:
             ("提交后核对后台记录", self.verify_history),
             ("提高起量力度 / 放量探索", self.enable_boost_strength),
             ("每户结束自动关页", self.auto_close),
-            ("全项目视频起量（每批最多100条）", self.all_videos),
+            ("项目全素材起量", self.all_videos),
         ]):
             button = ttk.Checkbutton(options, text=text, variable=var, style="Card.TCheckbutton")
             button.grid(row=n//2, column=n%2, columnspan=2 if n==4 else 1, sticky="w", padx=(0,p(8)), pady=p(2))
