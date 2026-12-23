@@ -32,6 +32,7 @@ from control_tasks import MODES, run_controls
 from error_log import diagnostic, save_log
 from boost_result import ClickedOnly, PendingSubmission, SubmissionReview, capture_task, confirm_submission
 from boost_flow import BoostFlow, DEFAULT_BUDGET, DEFAULT_HOURS, validate_values, verify_account
+from material_selection import MaterialSelector
 
 
 APP_VERSION = "V2.8.1"
@@ -46,10 +47,13 @@ class SkipAccount(Exception):
 
 
 class OceanEngineRPA:
-    def __init__(self, ui_queue, stop_event):
+    def __init__(self, ui_queue, stop_event, storage_state_path=None, sequence_offset=0, total_accounts=0):
         self.ui_queue = ui_queue
         self.stop_event = stop_event
+        self.storage_state_path = storage_state_path
+        self.sequence_offset = sequence_offset
         self.playwright = None
+        self.browser = None
         self.context = None
         self.page = None
         self.keep_browser_open = False
@@ -60,7 +64,7 @@ class OceanEngineRPA:
         self.all_videos = False
         self.auto_close = True
         self.close_boost_pages = False
-        self.total_accounts = 0
+        self.total_accounts = total_accounts
 
     def emit(self, kind, payload):
         self.ui_queue.put((kind, payload))
@@ -229,7 +233,227 @@ class OceanEngineRPA:
             self.cleanup_browser()
             self.emit("finished", None)
 
+    def run_ad_toggle(self, account_ids, target_state, use_system_chrome, allow_toggle):
+        summary = {"success": 0, "skip": 0, "fail": 0, "stopped": 0, "failed_accounts": [], "skipped_accounts": []}
+        try:
+            self.open_browser(use_system_chrome)
+            self.total_accounts = len(account_ids)
+            for index, account_id in enumerate(account_ids, 1):
+                self.active_seq = index
+                if self.stop_event.is_set():
+                    self.status(account_id, "已停止", "停止执行", note="用户停止")
+                    summary["stopped"] += 1
+                    break
+                try:
+                    self.process_ad_toggle_account(account_id, target_state, allow_toggle)
+                    summary["success"] += 1
+                except SkipAccount as exc:
+                    self.status(account_id, "已跳过", "跳过账户", note=str(exc))
+                    self.log(f"{account_id}：广告状态流程已跳过，原因：{exc}")
+                    summary["skip"] += 1
+                    summary["skipped_accounts"].append(account_id)
+                except Exception as exc:
+                    if self.stop_event.is_set():
+                        self.status(account_id, "已停止", "停止执行", note="用户停止")
+                        summary["stopped"] += 1
+                        break
+                    message = str(exc).splitlines()[0]
+                    self.status(account_id, "失败", "广告状态处理失败", note=message)
+                    self.log(f"{account_id}：广告状态处理失败，已记录并继续下一个账户。原因：{exc}")
+                    summary["fail"] += 1
+                    summary["failed_accounts"].append(account_id)
+            self.log(
+                "批量暂停/开启广告流程结束。"
+                f"成功 {summary['success']} 个，跳过 {summary['skip']} 个，失败 {summary['fail']} 个。"
+            )
+        except Exception:
+            self.log("执行异常：\n" + traceback.format_exc())
+        finally:
+            self.emit("summary", summary)
+            self.cleanup_browser()
+            self.emit("finished", None)
+
+    def run_worker(self, task_type, account_ids, task_args, use_system_chrome):
+        if task_type == "controls":
+            return run_controls(self, account_ids, use_system_chrome, *task_args, worker=True)
+        self.close_boost_pages = task_type == "material" and self.auto_close
+        summary = {"success": 0, "skip": 0, "fail": 0, "stopped": 0, "failed_accounts": [], "skipped_accounts": []}
+        try:
+            self.open_browser(use_system_chrome)
+            if not self.total_accounts:
+                self.total_accounts = len(account_ids)
+            for local_index, account_id in enumerate(account_ids, 1):
+                self.active_seq = self.sequence_offset + local_index
+                if self.stop_event.is_set():
+                    self.status(account_id, "已停止", "停止执行", note="用户停止")
+                    summary["stopped"] += 1
+                    break
+                try:
+                    if task_type == "material":
+                        self.process_account(account_id, *task_args)
+                    elif task_type == "roi":
+                        self.process_roi_account(account_id, *task_args)
+                    elif task_type == "delete":
+                        self.process_delete_project_account(account_id, *task_args)
+                    elif task_type == "ad_toggle":
+                        self.process_ad_toggle_account(account_id, *task_args)
+                    elif task_type == "select_materials":
+                        self.process_select_materials_account(account_id, *task_args)
+                    else:
+                        raise RuntimeError(f"不支持的并发任务类型：{task_type}")
+                    summary["success"] += 1
+                except PendingSubmission as exc:
+                    self.record_pending(summary, account_id, exc)
+                except SkipAccount as exc:
+                    self.status(account_id, "已跳过", "跳过账户", note=str(exc))
+                    summary["skip"] += 1
+                    summary["skipped_accounts"].append(account_id)
+                except Exception as exc:
+                    if self.stop_event.is_set():
+                        self.status(account_id, "已停止", "停止执行", note="用户停止")
+                        summary["stopped"] += 1
+                        break
+                    message = str(exc).partition("\n")[0] or type(exc).__name__
+                    self.status(account_id, "失败", "账户处理失败", note=message)
+                    self.log(f"{account_id}：并发处理失败，已继续下一个账户。原因：{traceback.format_exc()}")
+                    summary["fail"] += 1
+                    summary["failed_accounts"].append(account_id)
+                finally:
+                    if self.close_boost_pages:
+                        more = local_index < len(account_ids) and not self.stop_event.is_set()
+                        self.close_completed(account_id, self.page, more)
+        finally:
+            self.emit("worker_finished", summary)
+        return summary
+
+    def run_select_materials(self, account_ids, use_system_chrome, confirm_delete=False):
+        try:
+            summary = self.run_worker("select_materials", account_ids, (confirm_delete,), use_system_chrome)
+            self.emit("summary", summary)
+        except Exception:
+            self.log("素材勾选异常：\n" + traceback.format_exc())
+        finally:
+            self.cleanup_browser()
+            self.emit("finished", None)
+
+    def process_select_materials_account(self, account_id, confirm_delete=False):
+        self.check_stop()
+        self.page = self.context.new_page()
+        self.page.set_default_timeout(10_000)
+        self.keep_browser_open = True
+        with self.timed_step(account_id, "打开账户并等待加载"):
+            self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=60_000)
+            self.open_and_wait_for_interactive_manage_page(account_id)
+        with self.timed_step(account_id, "打开首个项目的视频素材"):
+            rows = self.page.locator('tr.ovui-tr').filter(
+                has_text=re.compile(r"ID\s*[:：]\s*\d+")
+            ).filter(has_text="预算")
+            if not rows.count():
+                raise SkipAccount("当前页没有可打开的项目")
+            title = rows.first.locator('td').nth(2).inner_text().splitlines()[0].strip()
+            if not title:
+                raise RuntimeError("项目名称为空，未尝试点击")
+            rows.first.get_by_text(title, exact=True).click(timeout=5000)
+        with self.timed_step(account_id, "跨页勾选重复投放及审核不通过素材"):
+            selector = MaterialSelector(self.page, self.stop_event, self.log)
+            result = selector.select_all_pages()
+        note = (f"已勾选 {result['selected']} 条；重复投放 {result['duplicate']} 条，"
+                f"审核不通过 {result['rejected']} 条（可重叠）；{result['pages']} 页")
+        if confirm_delete:
+            with self.timed_step(account_id, "核对并确认删除问题素材"):
+                result['submitted_delete'] = selector.delete_selected(result, confirmed=True)
+            if result['submitted_delete']:
+                self.status(account_id, "已完成", "已点击确定提交删除", note=f"提交 {result['submitted_delete']} 条；未等待后台结果")
+                self.log(f"{account_id}：已完成删除确认点击，保留标签页供平台后台处理。")
+            else:
+                self.status(account_id, "已完成", "没有问题素材，无需删除", note="未点击删除按钮")
+                self.log(f"{account_id}：没有问题素材，无需删除。")
+        else:
+            self.status(account_id, "已完成", "问题素材已勾选，未删除", note=note)
+            self.log(f"{account_id}：{note}。已保留独立标签页。")
+        return result
+
+    def process_ad_toggle_account(self, account_id, target_state, allow_toggle):
+        self.status(account_id, "执行中", "准备识别广告状态")
+        with self.timed_step(account_id, "打开账户链接"):
+            self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=60_000)
+
+        with self.timed_step(account_id, "等待页面加载/登录"):
+            self.open_and_wait_for_interactive_manage_page(account_id)
+
+        with self.timed_step(account_id, "识别广告当前状态"):
+            descriptors = self.get_ad_switch_descriptors()
+            if not descriptors:
+                raise SkipAccount("当前账户没有可识别的广告开关")
+            current_on = sum(1 for item in descriptors if item["enabled"])
+            current_off = len(descriptors) - current_on
+            self.log(
+                f"{account_id}：识别到 {len(descriptors)} 个广告，"
+                f"当前开启 {current_on} 个、暂停 {current_off} 个，目标状态：{target_state}。"
+            )
+
+        target_enabled = target_state == "开启"
+        matched = sum(1 for item in descriptors if item["enabled"] == target_enabled)
+        pending = len(descriptors) - matched
+        if pending == 0:
+            self.status(account_id, "已完成", "广告状态已符合目标", note=f"共 {len(descriptors)} 个，无需操作")
+            self.log(f"{account_id}：所有广告已经是“{target_state}”状态，无需点击。")
+            return True
+
+        if not allow_toggle:
+            self.keep_browser_open = True
+            self.status(
+                account_id,
+                "测试完成",
+                "已识别，未修改",
+                note=f"目标{target_state}，待修改 {pending} 个；未勾选实际修改",
+            )
+            self.log(f"{account_id}：测试模式仅识别状态，未修改 {pending} 个广告。")
+            return True
+
+        changed = 0
+        with self.timed_step(account_id, f"批量{target_state}广告"):
+            for _ in range(len(descriptors) + 2):
+                self.check_stop()
+                current = self.get_ad_switch_descriptors()
+                candidate = next((item for item in current if item["enabled"] != target_enabled), None)
+                if candidate is None:
+                    break
+                self.click_ad_switch_at(candidate["row_index"])
+                self.wait_for_ad_switch_state(candidate["row_index"], target_enabled)
+                changed += 1
+        remaining = [item for item in self.get_ad_switch_descriptors() if item["enabled"] != target_enabled]
+        if remaining:
+            raise RuntimeError(f"仍有 {len(remaining)} 个广告未切换到“{target_state}”")
+        self.status(account_id, "已完成", f"广告已{target_state}", note=f"共 {len(descriptors)} 个，实际修改 {changed} 个")
+        self.log(f"{account_id}：广告状态已全部切换为“{target_state}”，修改 {changed} 个。")
+        return True
+
     def open_browser(self, use_system_chrome):
+        if self.storage_state_path:
+            self.playwright = sync_playwright().start()
+            launch_args = [
+                "--disable-blink-features=AutomationControlled",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ]
+            launch_options = {"headless": False, "args": launch_args, "timeout": 60_000}
+            extra_options = {"channel": "chrome"} if use_system_chrome else {}
+            try:
+                self.browser = self.playwright.chromium.launch(**launch_options, **extra_options)
+                self.context = self.browser.new_context(
+                    storage_state=self.storage_state_path,
+                    viewport={"width": 1366, "height": 820},
+                )
+                self.page = self.context.new_page()
+                self.page.set_default_timeout(10_000)
+                self.log("已启动独立并发浏览器 Context。")
+                return
+            except Exception:
+                self.cleanup_browser()
+                raise
         USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.playwright = sync_playwright().start()
         launch_args = [
@@ -964,6 +1188,113 @@ class OceanEngineRPA:
             time.sleep(0.4)
         raise RuntimeError("点击确定后 20 秒内没有确认到删除结果")
 
+    def get_ad_switch_descriptors(self):
+        script = """
+        () => {
+          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
+          const visible = el => {
+            if (!el || !el.getBoundingClientRect) return false;
+            const rect = el.getBoundingClientRect();
+            const style = window.getComputedStyle(el);
+            return rect.width > 0 && rect.height > 0
+              && style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+          };
+          const enabled = el => {
+            const node = el.closest('.oc-switch, .ovui-switch, [role="switch"], button[aria-checked]') || el;
+            const checked = normalize(node.getAttribute('aria-checked') || el.getAttribute('aria-checked')).toLowerCase();
+            if (checked === 'true') return true;
+            if (checked === 'false') return false;
+            const input = node.querySelector('input[type="checkbox"]') || (node.matches('input[type="checkbox"]') ? node : null);
+            if (input) return !!input.checked;
+            const cls = normalize(node.className || el.className || '').toLowerCase();
+            if (/\\b(checked|open|active|on)\\b/.test(cls)) return true;
+            if (/\\b(off|close|closed|disabled)\\b/.test(cls)) return false;
+            const style = window.getComputedStyle(node);
+            if (style.backgroundColor.includes('0, 85, 255') || style.backgroundColor.includes('22, 100, 255')) return true;
+            const knob = node.querySelector('.ovui-switch__handle, [class*="handle"], [class*="Handler"]');
+            if (knob) {
+              const rect = node.getBoundingClientRect();
+              const knobRect = knob.getBoundingClientRect();
+              return (knobRect.left + knobRect.right) / 2 > (rect.left + rect.right) / 2;
+            }
+            return normalize(node.parentElement && node.parentElement.textContent).includes('投放中');
+          };
+          const selectors = "[role='row'], tr, .arco-table-tr, .ovui-tr, [class*='table-row'], [class*='tableRow']";
+          const rows = Array.from(document.querySelectorAll(selectors)).filter(visible);
+          const seen = new Set();
+          const result = [];
+          for (const row of rows) {
+            const text = normalize(row.textContent);
+            const switchNodes = Array.from(row.querySelectorAll(
+              '.oc-switch, .ovui-switch, [role="switch"], button[aria-checked]'
+            )).filter(visible);
+            const sw = switchNodes.find(item => item.matches('.ovui-switch, [role="switch"], button[aria-checked]')) || switchNodes[0];
+            if (!sw || seen.has(sw)) continue;
+            if (text.includes('项目名称') && !text.includes('ID:')) continue;
+            if (!text.includes('ID:') && !text.includes('投放中') && !text.includes('暂停') && !text.includes('预算') && !text.includes('ROI系数')) continue;
+            seen.add(sw);
+            result.push({enabled: enabled(sw), text: text.slice(0, 260)});
+          }
+          return result.map((item, row_index) => ({...item, row_index}));
+        }
+        """
+        return self.page.evaluate(script)
+
+    def get_ad_switch_handle(self, row_index):
+        script = """
+        rowIndex => {
+          const visible = el => {
+            if (!el || !el.getBoundingClientRect) return false;
+            const rect = el.getBoundingClientRect();
+            const style = window.getComputedStyle(el);
+            return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+          };
+          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim();
+          const rows = Array.from(document.querySelectorAll("[role='row'], tr, .arco-table-tr, .ovui-tr, [class*='table-row'], [class*='tableRow']"))
+            .filter(visible);
+          const seen = new Set();
+          const matches = [];
+          for (const row of rows) {
+            const text = normalize(row.textContent);
+            const nodes = Array.from(row.querySelectorAll('.oc-switch, .ovui-switch, [role="switch"], button[aria-checked]')).filter(visible);
+            const sw = nodes.find(item => item.matches('.ovui-switch, [role="switch"], button[aria-checked]')) || nodes[0];
+            if (!sw || seen.has(sw)) continue;
+            if (text.includes('项目名称') && !text.includes('ID:')) continue;
+            if (!text.includes('ID:') && !text.includes('投放中') && !text.includes('暂停') && !text.includes('预算') && !text.includes('ROI系数')) continue;
+            seen.add(sw);
+            matches.push(sw);
+          }
+          const root = matches[rowIndex] || null;
+          if (!root) return null;
+          return root.querySelector('.ovui-switch, [role="switch"], button[aria-checked]') || root;
+        }
+        """
+        return self.page.evaluate_handle(script, row_index).as_element()
+
+    def click_ad_switch_at(self, row_index):
+        switch = self.get_ad_switch_handle(row_index)
+        if switch is None:
+            raise RuntimeError(f"找不到第 {row_index + 1} 个广告开关")
+        try:
+            switch.scroll_into_view_if_needed(timeout=3_000)
+        except Exception:
+            pass
+        try:
+            switch.click(timeout=3_000, force=True)
+        except Exception:
+            self.click_element_center_by_js(switch)
+        time.sleep(0.8)
+
+    def wait_for_ad_switch_state(self, row_index, expected_enabled):
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            self.check_stop()
+            descriptors = self.get_ad_switch_descriptors()
+            if row_index < len(descriptors) and descriptors[row_index]["enabled"] == expected_enabled:
+                return
+            time.sleep(0.3)
+        raise RuntimeError(f"点击广告开关后未确认状态已变为{'开启' if expected_enabled else '暂停'}")
+
     def click_roi_edit_button(self, account_id=""):
         last_error = ""
         for attempt in range(1, 7):
@@ -1549,7 +1880,7 @@ class OceanEngineRPA:
         )
 
     def check_stop(self):
-        if self.stop_event.is_set():
+        if self.stop_event.is_set() or self.abort_requested:
             raise RuntimeError("用户停止执行")
 
     def cleanup_browser(self):
@@ -1569,6 +1900,13 @@ class OceanEngineRPA:
             self.context = None
             self.page = None
         try:
+            if self.browser is not None:
+                self.browser.close()
+        except Exception as exc:
+            self.log(f"关闭并发浏览器时出现异常：{exc}")
+        finally:
+            self.browser = None
+        try:
             if self.playwright is not None:
                 self.playwright.stop()
         except Exception as exc:
@@ -1577,6 +1915,7 @@ class OceanEngineRPA:
             self.playwright = None
 
     def abort(self):
+        """只设置中止标记；浏览器必须由创建它的后台线程负责关闭。"""
         self.abort_requested = True
         self.keep_browser_open = False
 
@@ -1599,6 +1938,7 @@ class App(DesktopView, ScheduleView):
         self.worker = None
         self.current_rpa = None
         self.current_rpas = []
+        self.parallel_summaries = []
         self.rows = {}
         self.account_starts = {}
         self.account_ids = []
@@ -1617,11 +1957,11 @@ class App(DesktopView, ScheduleView):
         self.task_filter = StringVar(value=MODES[0])
         self.confirm_tasks = BooleanVar(value=False)
         self.enable_boost_strength = BooleanVar(value=True)
+        self.allow_confirm_delete_project = BooleanVar(value=False)
         self.ad_target_state = StringVar(value="暂停")
         self.allow_ad_toggle = BooleanVar(value=False)
         self.confirm_delete_materials = BooleanVar(value=False)
-        self.concurrency = StringVar(value="1")
-        self.allow_confirm_delete_project = BooleanVar(value=False)
+        self.concurrency = StringVar(value="2")
         self.last_task_type = "material"
         self.setup_view(APP_VERSION)
         self.root.after(100, self.drain_queue)
@@ -1662,7 +2002,6 @@ class App(DesktopView, ScheduleView):
         self.worker = threading.Thread(target=refresh, daemon=True)
         self.worker.start()
 
-
     def start_material(self):
         self.last_task_type = "material"
         self.start(task_type="material")
@@ -1677,6 +2016,14 @@ class App(DesktopView, ScheduleView):
     def start_delete_projects(self):
         self.last_task_type = "delete"
         self.start(task_type="delete")
+
+    def start_ad_toggle(self):
+        self.last_task_type = "ad_toggle"
+        self.start(task_type="ad_toggle")
+
+    def start_select_materials(self):
+        self.last_task_type = "select_materials"
+        self.start(task_type="select_materials")
 
     def start(self, task_type="material", manual_retry=False):
         if self.is_loop_waiting or (self.worker and self.worker.is_alive()):
@@ -1709,6 +2056,23 @@ class App(DesktopView, ScheduleView):
         if task_type == "roi" and not self.roi_value.get().strip():
             messagebox.showwarning("缺少 ROI 系数", "请先输入 ROI 系数。")
             return
+        if task_type == "ad_toggle" and self.ad_target_state.get() not in {"暂停", "开启"}:
+            messagebox.showwarning("缺少目标状态", "请选择广告目标状态：暂停或开启。")
+            return
+        try:
+            concurrency = max(1, min(5, int(self.concurrency.get().strip() or "2")))
+        except ValueError:
+            messagebox.showwarning("并发数错误", "并发数请输入 1 到 5 的整数。")
+            return
+        if task_type == "select_materials":
+            deleting = self.confirm_delete_materials.get()
+            if not messagebox.askyesno(
+                "确认批量删除问题素材" if deleting else "批量勾选问题素材",
+                f"将处理 {len(account_ids)} 个账户，各账户当前列表首个项目的视频素材全部分页。\n"
+                + ("已勾选确认删除：将永久删除重复投放或审核不通过的素材，不可恢复。是否继续？"
+                   if deleting else "未勾选确认删除：只选中问题素材，不删除，保留页面。是否继续？"),
+            ):
+                return
         if task_type == "material":
             try:
                 validate_values(self.budget.get().strip(), self.duration.get().strip())
@@ -1762,6 +2126,23 @@ class App(DesktopView, ScheduleView):
                 if not ok:
                     return
 
+        if task_type == "ad_toggle":
+            target_state = self.ad_target_state.get()
+            if self.allow_ad_toggle.get():
+                ok = messagebox.askyesno(
+                    "确认修改广告状态",
+                    f"你已勾选允许实际修改广告状态。确定要批量将 {len(account_ids)} 个账户的广告切换为“{target_state}”吗？",
+                )
+                if not ok:
+                    return
+            else:
+                ok = messagebox.askyesno(
+                    "广告状态识别模式",
+                    f"当前未勾选实际修改，工具只会识别 {len(account_ids)} 个账户的广告状态，不会点击开关。是否继续？",
+                )
+                if not ok:
+                    return
+
         self.rows.clear()
         self.account_starts.clear()
         self.failed_accounts = []
@@ -1789,6 +2170,8 @@ class App(DesktopView, ScheduleView):
             rpa.auto_close = self.auto_close.get()
             self.append_log(f"起量设置：{'全项目视频，每批独立预算' if rpa.all_videos else rpa.spend_range}，自动关页={rpa.auto_close}，"
                             f"提交={self.allow_submit.get()}，核验={self.verify_history.get()}")
+        self.current_rpas = []
+        self.parallel_summaries = []
         target = rpa.run
         args = (
             account_ids,
@@ -1817,12 +2200,135 @@ class App(DesktopView, ScheduleView):
                 self.use_system_chrome.get(),
                 self.allow_confirm_delete_project.get(),
             )
-        self.worker = threading.Thread(
-            target=target,
-            args=args,
-            daemon=True,
-        )
+        if task_type == "ad_toggle":
+            target = rpa.run_ad_toggle
+            args = (
+                account_ids,
+                self.ad_target_state.get(),
+                self.use_system_chrome.get(),
+                self.allow_ad_toggle.get(),
+            )
+        if task_type == "select_materials":
+            target = rpa.run_select_materials
+            args = (account_ids, self.use_system_chrome.get(), self.confirm_delete_materials.get())
+        if concurrency > 1:
+            self.worker = threading.Thread(
+                target=self.run_parallel_task,
+                args=(task_type, account_ids, args, concurrency, self.use_system_chrome.get()),
+                daemon=True,
+            )
+        else:
+            self.current_rpas = [rpa]
+            self.worker = threading.Thread(target=target, args=args, daemon=True)
         self.worker.start()
+
+    def run_parallel_task(self, task_type, account_ids, args, concurrency, use_system_chrome):
+        """先从持久化登录资料导出登录态，再用独立 Context 并发处理账户。"""
+        import tempfile
+        storage_path = Path(tempfile.gettempdir()) / f"oceanengine_rpa_state_{os.getpid()}.json"
+        master = OceanEngineRPA(self.ui_queue, self.stop_event, total_accounts=len(account_ids))
+        master.close_boost_pages = task_type == "controls" or (task_type == "material" and self.current_rpa.auto_close)
+        self.current_rpas = [master]
+        summaries = []
+        try:
+            master.open_browser(use_system_chrome)
+            first_account = account_ids[0]
+            master.page.goto(f"{MANAGE_URL_PREFIX}{first_account}", wait_until="domcontentloaded", timeout=60_000)
+            master.open_and_wait_for_interactive_manage_page(first_account)
+            master.context.storage_state(path=str(storage_path))
+            master.cleanup_browser()
+
+            chunk_size = max(1, (len(account_ids) + concurrency - 1) // concurrency)
+            chunks = [account_ids[i:i + chunk_size] for i in range(0, len(account_ids), chunk_size)]
+            threads = []
+            worker_summaries = queue.Queue()
+
+            def worker_entry(worker_rpa, worker_chunk, worker_args):
+                try:
+                    worker_summaries.put(
+                        worker_rpa.run_worker(task_type, worker_chunk, worker_args, use_system_chrome)
+                    )
+                except Exception as exc:
+                    for index, account_id in enumerate(worker_chunk, 1):
+                        worker_rpa.active_seq = worker_rpa.sequence_offset + index
+                        worker_rpa.status(account_id, "已停止" if self.stop_event.is_set() else "失败",
+                                          "并发浏览器启动失败", note=str(exc).splitlines()[0])
+                    stopped = self.stop_event.is_set()
+                    worker_summaries.put({"fail": 0 if stopped else len(worker_chunk),
+                        "stopped": len(worker_chunk) if stopped else 0,
+                        "failed_accounts": [] if stopped else worker_chunk})
+                finally:
+                    worker_rpa.cleanup_browser()
+
+            for worker_index, chunk in enumerate(chunks):
+                offset = worker_index * chunk_size
+                worker_rpa = OceanEngineRPA(
+                    self.ui_queue,
+                    self.stop_event,
+                    storage_state_path=str(storage_path),
+                    sequence_offset=offset,
+                    total_accounts=len(account_ids),
+                )
+                if task_type == "material":
+                    worker_rpa.spend_range = self.current_rpa.spend_range
+                    worker_rpa.all_videos = self.current_rpa.all_videos
+                    worker_rpa.auto_close = self.current_rpa.auto_close
+                self.current_rpas.append(worker_rpa)
+                worker = threading.Thread(
+                    target=worker_entry,
+                    args=(worker_rpa, chunk, self.parallel_task_args(task_type, args)),
+                    daemon=True,
+                )
+                threads.append(worker)
+                worker.start()
+            summaries = [worker_summaries.get() for _ in threads]
+            summary = {"success": 0, "skip": 0, "fail": 0, "stopped": 0, "failed_accounts": [], "skipped_accounts": []}
+            for item in summaries:
+                summary["pending"] = summary.get("pending", 0) + item.get("pending", 0)
+                for key in ("success", "skip", "fail", "stopped"):
+                    summary[key] += item.get(key, 0)
+                summary["failed_accounts"].extend(item.get("failed_accounts", []))
+                summary["skipped_accounts"].extend(item.get("skipped_accounts", []))
+            self.ui_queue.put(("summary", summary))
+            self.append_parallel_log(summary)
+            try:
+                storage_path.unlink(missing_ok=True)
+            except OSError:
+                self.ui_queue.put(("log", "临时登录文件暂时无法清理，关窗后重试。"))
+            for worker in threads:
+                worker.join()
+        except Exception:
+            self.ui_queue.put(("log", "并发执行异常：\n" + traceback.format_exc()))
+        finally:
+            master.keep_browser_open = master.context is not None
+            master.cleanup_browser()
+            try:
+                if storage_path.exists():
+                    storage_path.unlink()
+            except OSError:
+                pass
+            self.current_rpas = []
+            self.ui_queue.put(("finished", None))
+
+    def parallel_task_args(self, task_type, args):
+        if task_type == "controls":
+            return args[3:5]
+        if task_type == "material":
+            return (args[1], args[2], args[4], args[5], args[6] if len(args) > 6 else False)
+        if task_type == "roi":
+            return (args[1], args[3])
+        if task_type == "delete":
+            return (args[2],)
+        if task_type == "ad_toggle":
+            return (args[1], args[3])
+        if task_type == "select_materials":
+            return (args[2],)
+        return args
+
+    def append_parallel_log(self, summary):
+        self.ui_queue.put(("log", "并发账户处理结束。"
+            f"成功 {summary['success']} 个，跳过 {summary['skip']} 个，失败 {summary['fail']} 个"
+            + (f"，待核实 {summary['pending']} 个。" if summary.get("pending") else "。")))
 
     def stop(self):
         self.stop_event.set()
@@ -1831,11 +2337,13 @@ class App(DesktopView, ScheduleView):
             self.append_log("已取消定时等待。")
             return
         self.global_stop.config(state="disabled")
-        if self.current_rpa is not None:
-            self.current_rpa.abort()
+        for rpa in list(self.current_rpas or ([self.current_rpa] if self.current_rpa else [])):
+            rpa.abort()
         self.start_button.config(state="disabled")
         self.delete_project_button.config(state="disabled")
         self.tasks_button.config(state="disabled")
+        self.ad_toggle_button.config(state="disabled")
+        self.select_materials_button.config(state="disabled")
         self.retry_failed_button.config(state="disabled")
         self.export_failed_button.config(state="disabled")
         self.stop_button.config(state="disabled")
@@ -1862,6 +2370,8 @@ class App(DesktopView, ScheduleView):
                 self.received_summary = True
                 self.apply_summary(payload)
                 refresh = None
+            elif kind == "worker_finished":
+                self.parallel_summaries.append(payload)
             elif kind == "finished":
                 self.finish_round()
         if refresh is not None:
@@ -2129,3 +2639,13 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
+
+
+
+
