@@ -76,6 +76,32 @@ def manifest():
     return release
 
 
+def apply_delta(current, stage, names, delta, log):
+    archive = stage.parent / "runtime-delta.zip"
+    fetch(delta["sha256"] + ".zip", archive, delta["size"])
+    original = set(names)
+    with ZipFile(archive) as z:
+        targets = json.loads(z.read("files.json"))
+        changed = set(z.namelist()) - {"files.json"}
+        if not isinstance(targets, list) or not changed.issubset(targets):
+            raise ValueError("运行库差分清单错误")
+        for name in targets:
+            dest = stage / name
+            if (not name.startswith("_internal/") or name.startswith(BROWSER)
+                    or ":" in name or "\\" in name or ".." in Path(name).parts
+                    or not dest.resolve().is_relative_to((stage / "_internal").resolve())):
+                raise ValueError("运行库文件路径无效")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if name in changed:
+                with z.open(name) as src, dest.open("xb") as out:
+                    shutil.copyfileobj(src, out)
+            elif name in original:
+                shutil.copyfile(current / name, dest)
+            else:
+                raise ValueError("运行库缺少源文件")
+    log(f"运行库差分 {delta['size']} 字节，更新 {len(changed)} 个，复用 {len(targets)-len(changed)} 个")
+
+
 def install(current, target, release, log):
     # Only a fully verified directory is ever eligible for activation.
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
@@ -84,7 +110,9 @@ def install(current, target, release, log):
         for part in PARTS:
             meta = release["parts"][part]
             names = files(current, part)
-            if names and fingerprint(current, names) == meta["tree"]:
+            local_tree = fingerprint(current, names) if names else None
+            delta = meta.get("delta") if part == "runtime" else None
+            if local_tree and local_tree == meta["tree"]:
                 for name in names:
                     dst = stage / name
                     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -93,6 +121,8 @@ def install(current, target, release, log):
                     except OSError:
                         shutil.copyfile(current / name, dst)
                 log(f"复用 {part}")
+            elif local_tree and delta and local_tree == delta["base"] and delta["size"] < meta["size"]:
+                apply_delta(current, stage, names, delta, log)
             else:
                 archive = Path(tmp) / (part + ".zip")
                 log(f"下载 {part}，{meta['size']} 字节")
@@ -154,6 +184,10 @@ def prune(cache, keep, log):
             if not marker.is_file() or set(p.name for p in path.iterdir()) != {EXE,"_internal",".managed"}:
                 continue
             if any(p.is_symlink() or getattr(p,"is_junction",lambda:False)() for p in path.rglob("*")):
+                continue
+            import psutil
+            if any(p.info["exe"] and Path(p.info["exe"]) == path / EXE
+                   for p in psutil.process_iter(["exe"])):
                 continue
             trees=json.loads(marker.read_text(encoding="ascii"))
             if all(fingerprint(path,files(path,part)) == trees[part] for part in PARTS):

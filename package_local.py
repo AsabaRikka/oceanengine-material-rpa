@@ -65,7 +65,7 @@ def build():
     doc=Path("docs")/f"V{VERSION}使用说明.md"
     sources=[Path(m+".py") for m in MODULES+["build_release","package_local","publish_release",
              "update_server","stress_videos","oceanengine_rpa_desktop","oceanengine_rpa_desktop_win10"]]
-    sources += [Path(x+".py") for x in """test_advisor_guide test_all_videos test_boost_flow test_boost_options test_boost_paging test_boost_result test_boost_review test_budget_limit test_control_tasks test_lan_update test_local_release test_login_recovery test_material_selection test_schedule""".split()]
+    sources += [Path(x+".py") for x in """test_advisor_guide test_all_videos test_boost_flow test_boost_options test_boost_paging test_boost_result test_boost_review test_budget_limit test_control_tasks test_lan_update test_runtime_delta test_local_release test_login_recovery test_material_selection test_schedule""".split()]
     sources += [doc,Path("docs/LAN发布说明.md"),Path("OceanEngineMaterialRPA-release.spec"),Path("启动素材起量RPA.bat")]
     snapshot={f:f.read_bytes() for f in sources}
     for f,content in snapshot.items():

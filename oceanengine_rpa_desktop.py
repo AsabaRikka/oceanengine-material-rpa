@@ -36,7 +36,7 @@ from material_selection import MaterialSelector
 
 
 from run_history import Round, attach
-APP_VERSION = "V2.9.0"
+APP_VERSION = "V2.9.2"
 WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"

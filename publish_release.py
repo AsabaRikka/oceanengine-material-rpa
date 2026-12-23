@@ -34,8 +34,11 @@ def publish(number):
     old = remote("if(Test-Path latest.json){((Get-Content latest.json -Raw | ConvertFrom-Json).payload | ConvertFrom-Json).version}")
     if old and version(old) >= version(number):
         raise ValueError("仅允许发布更高版本")
-    for name in [*PARTS, "latest"]:
-        sha = hashlib.sha256(latest.read_bytes()).hexdigest() if name == "latest" else meta["parts"][name]["sha256"]
+    packages = dict(meta["parts"])
+    if "delta" in packages["runtime"]:
+        packages["runtime-delta"] = packages["runtime"]["delta"]
+    for name in [*packages, "latest"]:
+        sha = hashlib.sha256(latest.read_bytes()).hexdigest() if name == "latest" else packages[name]["sha256"]
         if not re.fullmatch("[a-f0-9]{64}", sha):
             raise ValueError(name)
         path = latest if name == "latest" else folder / (sha + ".zip")
