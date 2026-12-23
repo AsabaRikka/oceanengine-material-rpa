@@ -45,18 +45,24 @@ class ManagePage:
                 stable_started_at = None
                 time.sleep(0.5)
                 continue
-            if self.page.url.startswith(MANAGE_URL_PREFIX.split("?")[0]):
+            on_target = self.page.url.startswith(MANAGE_URL_PREFIX.split("?")[0])
+            if on_target:
                 verify_account(self.page.url, account_id)
             if self.page.get_by_text(re.compile(r"^(无权访问该账户|暂无该账户权限|账户已被封禁|无权限访问该账户)$")).filter(visible=True).count():
                 raise RuntimeError("账户无权限或已停用，请检查登录账户")
             manage_loaded = self.is_manage_page_loaded()
             page_loading = self.is_page_still_loading()
-            if manage_loaded and page_loading:
+            if not on_target:
+                loading_started_at = stable_started_at = None
+                time.sleep(.5)
+                continue
+            if not manage_loaded or page_loading:
                 stable_started_at = None
                 if loading_started_at is None:
                     loading_started_at = time.time()
                     self.log("页面仍在加载中，等待加载完成...")
                 elif time.time() - loading_started_at >= load_timeout_seconds:
+                    self.log(f"{account_id}：管理页等待超时，识别到管理内容={manage_loaded}，加载中={page_loading}")
                     raise TimeoutError("界面加载超时")
                 time.sleep(1)
                 continue

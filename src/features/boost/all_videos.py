@@ -5,7 +5,7 @@ from src.features.boost.boost_flow import BoostFlow, PageSizeError, PendingSubmi
 from src.services.error_log import diagnostic
 from src.services.run_history import Round, attach
 from src.features.boost.boost_result import capture_task, confirm_submission
-from src.features.boost.video_picker import batches, turn, VideoPicker, TOTAL
+from src.features.boost.video_picker import batches, turn, VideoPicker, VideoPageError, TOTAL
 
 
 PROJECT = re.compile(r"项目ID\s*[:：]\s*(\d+)")
@@ -28,6 +28,7 @@ class AllVideos:
         self.pager = self.page.locator(".ovui-pagination:visible")
         self.session = runner.session if isinstance(getattr(runner,"session",None),Round) else None
         self.opened = False
+        self.batch = ""
         self.done = self.uncertain = self.videos = 0
         self.clicked = self.clicked_videos = 0
 
@@ -140,6 +141,27 @@ class AllVideos:
             raise RuntimeError("表单的项目 ID 不匹配，未提交")
         return VideoPicker(flow)
 
+    def read_or_select(self, picker, project, number, group=None, pages=None):
+        # 只重建未提交的选材表单。沿用原批 ID，避免在半选状态下重复点击。
+        for attempt in range(2):
+            self.r.check_stop()
+            try:
+                result = picker.snapshot() if group is None else picker.add(group, pages)
+                if group is not None and result != set().union(*group.values()):
+                    raise RuntimeError("选材与本批计划不一致，未提交")
+                return picker, result
+            except (PlaywrightTimeout, VideoPageError) as exc:
+                if attempt:
+                    raise
+                self.r.check_stop()
+                verify_account(self.page.url, self.account)
+                self.r.log(diagnostic(exc, self.account, self.stage, project=project,
+                                      batch=self.batch, details="提交前重开空表单 1/1"))
+                self.progress(f"项目 {project} {self.stage}超时或分页异常，重开空表单一次")
+                picker = self.open_picker(project, number)
+                if picker is None:
+                    raise RuntimeError("重新打开后起量入口不可用") from exc
+
     def run_project(self, project, number, budget, hours, boost, submit, verify):
         picker = self.open_picker(project, number)
         if picker is None:
@@ -148,7 +170,7 @@ class AllVideos:
             self.progress(f"项目 {project} 未开放起量，已跳过")
             return False
         self.stage = "扫描视频"
-        pages = picker.snapshot()
+        picker, pages = self.read_or_select(picker, project, number)
         usable = pages
         used = set()
         if self.session and submit:
@@ -180,10 +202,10 @@ class AllVideos:
                 picker = self.open_picker(project, number)
                 if picker is None:
                     raise RuntimeError("起量入口不可用")
-            flow = picker.flow
             self.progress(f"{tag} 正在添加视频")
             self.stage = "选择视频"
-            selected = picker.add(group, pages)
+            picker, selected = self.read_or_select(picker, project, number, group, pages)
+            flow = picker.flow
             self.stage = "填写并校验预算和时长"
             flow.fill(budget, hours, boost)
             self.stage = "读取任务标识"

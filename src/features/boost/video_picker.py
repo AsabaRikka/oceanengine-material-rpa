@@ -9,6 +9,10 @@ TOTAL = re.compile(r"共\s*([\d,]+)\s*条记录")
 ROW_IDS = r"rows=>rows.map(r=>r.cells[1]?.innerText.match(/素材ID\s*[:：]\s*(\d+)/)?.[1])"
 
 
+class VideoPageError(RuntimeError):
+    """分页未稳定，尚未进入任务提交阶段。"""
+
+
 def batches(pages):
     seen = set()
     group = defaultdict(set)
@@ -57,9 +61,15 @@ class VideoPicker:
             active = self.pager.locator(".ovui-page-turner__item--active:visible")
             if active.count() and active.inner_text().strip() != str(number):
                 previous = flow.rows.evaluate_all(ROW_IDS)
-            turn(self.pager, number)
+            try:
+                turn(self.pager, number)
+            except AssertionError as exc:
+                raise VideoPageError(f"视频第 {number} 页页码未就绪") from exc
         target = min(LIMIT, self.total - (number - 1) * LIMIT)
-        expect(flow.rows).to_have_count(target, timeout=15000)
+        try:
+            expect(flow.rows).to_have_count(target, timeout=15000)
+        except AssertionError as exc:
+            raise VideoPageError(f"视频第 {number} 页预期 {target} 行，实际 {flow.rows.count()} 行") from exc
         until = time.monotonic() + 15
         last = None
         while time.monotonic() < until:
@@ -71,12 +81,17 @@ class VideoPicker:
                 return [id, !!box && !box.disabled && !box.closest('.ovui-checkbox--disabled,[aria-disabled=true]')];
             })""")
             items = dict(raw)
-            if (raw == last and len(items) == target and None not in items
+            if (raw == last and len(raw) == len(items) == target and None not in items
                     and items.keys() != set(previous)
                     and not set(seen).intersection(items)):
                 return items
             last = raw
-        raise RuntimeError(f"视频第 {number} 页数据变化或 ID 重复，停止当前项目")
+        if last is None:
+            raise VideoPageError(f"视频第 {number} 页读取超时")
+        raise VideoPageError(
+            f"视频第 {number} 页未稳定，预期 {target} 行，实际 {len(last)} 行，"
+            f"缺失 ID {sum(k is None for k, _ in last)}，页内重复 {len(last)-len(items)}，"
+            f"跨页重复 {len(set(seen).intersection(items))}，仍为上页 {items.keys()==set(previous)}")
 
     def snapshot(self):
         pages, seen = [], set()

@@ -68,13 +68,18 @@ class ResultActions:
             return
         try:
             rows = [self.tree.item(item, "values") for item in self.tree.get_children()]
-            save_log(path, APP_VERSION, rows, self.log_text.get("1.0", "end-1c"))
+            messages = self.log_text.get("1.0", "end-1c")
+            earlier = [entry for entry in self.diagnostic_history if entry not in messages]
+            if earlier:
+                messages = "\n".join(["早期异常堆栈（保留最近 256 条诊断）", *earlier, "", "近期日志", messages])
+            save_log(path, APP_VERSION, rows, messages)
         except OSError as exc:
             messagebox.showerror("日志导出失败", str(exc))
             return
         self.append_log("已导出脱敏报错日志。")
 
     def clear_log(self):
+        self.diagnostic_history.clear()
         self.log_text.delete("1.0", END)
 
     @staticmethod

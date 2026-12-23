@@ -1,3 +1,4 @@
+from collections import deque
 from tkinter import BOTH, END, LEFT, RIGHT, TOP, BOTTOM, VERTICAL, HORIZONTAL, X, Y
 from src.ui.panels.overview import Overview
 from tkinter import Canvas, Text, Frame, Label, ttk
@@ -8,6 +9,7 @@ import time
 
 class Dashboard(Overview):
     def build_dashboard(self, right_col):
+        self.diagnostic_history = deque(maxlen=256)
         p = self.px
 
         self.build_metrics(right_col)
@@ -230,7 +232,10 @@ class Dashboard(Overview):
             tag = "success"
         elif any(word in text for word in ("第 ", "定时循环", "立即执行", "==========")):
             tag = "accent"
-        self.log_text.insert(END, f"[{time.strftime('%H:%M:%S')}] ", ("time",))
+        stamp = f"[{time.strftime('%H:%M:%S')}] "
+        if "[诊断]" in text:
+            self.diagnostic_history.append(stamp + text)
+        self.log_text.insert(END, stamp, ("time",))
         self.log_text.insert(END, f"{text}\n", (tag,))
         if int(self.log_text.index("end-1c").split(".")[0]) > 2500:
             self.log_text.delete("1.0","501.0")
