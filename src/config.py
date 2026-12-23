@@ -6,7 +6,15 @@ from pathlib import Path
 APP_VERSION = "V3.0.0"
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parents[1]
-for bundled_browsers_dir in (APP_DIR / "ms-playwright", APP_DIR / "_internal" / "ms-playwright"):
+def source_browser(root):
+    current = root / "runtime" / "browser"
+    legacy = root / "ms-playwright"
+    return legacy if not current.exists() and legacy.is_dir() else current
+
+
+browser_dirs = ((APP_DIR / "ms-playwright", APP_DIR / "_internal" / "ms-playwright")
+                if FROZEN else (source_browser(APP_DIR),))
+for bundled_browsers_dir in browser_dirs:
     if bundled_browsers_dir.exists():
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(bundled_browsers_dir)
         break
@@ -20,3 +28,11 @@ def data_root():
         return Path(os.getenv("JULIANG_TEST_HOME", APP_DIR))
     from src.services.lan_update import child_mode
     return APP_DIR.parent.parent if child_mode() else APP_DIR
+
+
+def history_dir(root):
+    legacy = root / "local_data"
+    if FROZEN or root != APP_DIR or os.getenv("JULIANG_TEST_HOME"):
+        return legacy
+    current = root / "runtime" / "data"
+    return legacy if not current.exists() and legacy.is_dir() else current

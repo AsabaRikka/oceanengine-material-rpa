@@ -7,7 +7,7 @@ from PyInstaller.utils.win32.versioninfo import (
 )
 
 root = Path(SPECPATH).parent
-entry = root / "oceanengine_rpa_desktop.py"
+entry = root / "scripts" / "oceanengine_rpa_desktop.py"
 version = re.search(r'^APP_VERSION = "V([0-9.]+)"', (root / "src/config.py").read_text(encoding="utf-8-sig"), re.M)[1]
 parts = tuple(map(int, version.split("."))) + (0,)
 name = "OceanEngineMaterialRPA"
@@ -24,7 +24,10 @@ info = VSVersionInfo(
         VarFileInfo([VarStruct("Translation", [2052, 1200])]),
     ],
 )
-browser = root / "ms-playwright" / "chromium-1208"
+browser_root = root / "runtime" / "browser"
+if not browser_root.exists():
+    browser_root = root / "ms-playwright"
+browser = browser_root / "chromium-1208"
 if not (browser / "chrome-win64" / "chrome.exe").is_file():
     raise FileNotFoundError(browser)
 datas, binaries, hiddenimports = collect_all("playwright")

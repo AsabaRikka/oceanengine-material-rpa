@@ -1,11 +1,11 @@
 # 本地开发
 - 环境按 docs/工程维护.md 设置，使用现有 Python 3.14 与项目浏览器。
-- 启动 python -B oceanengine_rpa_desktop.py
+- 启动 python -B -m src.main，Windows 10 兼容模式使用 python -B -m scripts.oceanengine_rpa_desktop_win10
 - 检查 python -B -m scripts.check
 - 回归 python -B -m unittest discover -v
 - 模拟压测 python -B -m tests.stress.stress_videos 3 5 431 150
 - 本地打包 python -B -m scripts.package_local
-- src/config.py 维护版本和路径，根目录仅保留启动器和工程文件。
+- src/config.py 维护路径。根目录仅保留双击启动器和工程文件。开发用浏览器放 runtime/browser，构建缓存放 .tmp/build。
 - src/ui 负责交互，src/core 负责调度，src/browser 负责浏览器，src/features 负责业务。
 - src/models 定义任务与批次，src/services 管理本地服务和更新。底层不得依赖界面。
 - 每个文件以 300 行为目标，超过 400 行拆分。归档文件不用于构建。

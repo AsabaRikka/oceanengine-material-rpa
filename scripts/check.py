@@ -39,7 +39,7 @@ def check_file(path, text):
                  if s.is_assigned() or s.is_imported() or s.is_namespace())
     for name in sorted(set(references(table, known))):
         yield f"{path} 未定义名称 {name}"
-    limit = 99 if path.parent == Path(".") or path == Path("src/main.py") else 400
+    limit = 99 if path.name.startswith("oceanengine_rpa_desktop") or path == Path("src/main.py") else 400
     if len(text.splitlines()) > limit:
         yield f"{path} 超过 {limit} 行，请检查职责"
     if path.parts[0] == "src" and path.parts[1] not in ("ui", "main.py"):
@@ -74,7 +74,9 @@ def check_dependencies():
 def main():
     errors = list(check_dependencies())
     files = [p for folder in ("src", "scripts", "tests") for p in code_files(folder)]
-    files.extend([Path("oceanengine_rpa_desktop.py"), Path("oceanengine_rpa_desktop_win10.py")])
+    for item in ROOT.iterdir():
+        if item.suffix.lower() in {".py", ".spec", ".zip", ".exe"} or item.name in {"build", "__pycache__"}:
+            errors.append(f"根目录存在散落文件或缓存，请归类存放 {item.name}")
     sizes = {}
     for path in files:
         text = (ROOT / path).read_text(encoding="utf-8-sig")

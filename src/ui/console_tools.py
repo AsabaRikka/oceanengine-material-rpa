@@ -3,6 +3,7 @@ import time
 import threading
 from tkinter import Toplevel, ttk, StringVar, BooleanVar, messagebox, simpledialog, filedialog
 from decimal import Decimal
+from src.config import history_dir
 from src.services.diagnostics import Diagnostics
 from src.services.run_history import LIMITS, Round, read, save, entries
 
@@ -15,7 +16,7 @@ DANGEROUS = ("allow_submit","roi_submit","allow_confirm_delete_project","confirm
 
 class ConsoleTools:
     def setup_tools(self, root, version):
-        self.local = root / "local_data"
+        self.local = history_dir(root)
         self.diag = Diagnostics(root, version)
         self.session = self.resume_path = None
         self.pause = threading.Event()

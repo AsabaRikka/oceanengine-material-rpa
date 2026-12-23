@@ -7,7 +7,7 @@ import subprocess
 import sys
 import re
 import shutil
-from src.config import APP_VERSION
+from src.config import APP_VERSION, source_browser
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = APP_VERSION[1:]
@@ -63,7 +63,7 @@ def build():
     work = ROOT/".tmp"
     work.mkdir(exist_ok=True)
     os.environ.update(TEMP=str(work),TMP=str(work),PYINSTALLER_CONFIG_DIR=str(work/"pyinstaller"),
-                      PYTHONHASHSEED="0",PYTHONUTF8="1",PLAYWRIGHT_BROWSERS_PATH=str(ROOT/"ms-playwright"))
+                      PYTHONHASHSEED="0",PYTHONUTF8="1",PLAYWRIGHT_BROWSERS_PATH=str(source_browser(ROOT)))
     dst=ROOT/"dist"
     app=dst/NAME
     if any(p.exists() for p in (app,dst/(NAME+".zip"),dst/(NAME+"-source.zip"))):
@@ -72,13 +72,14 @@ def build():
     sources = [p for directory in ("src","scripts","tests") for p in code_files(directory)]
     sources += [doc, Path("docs/LAN发布说明.md"), Path("docs/工程维护.md"),
                 Path("configs/OceanEngineMaterialRPA-release.spec"), Path("启动素材起量RPA.bat"),
-                Path("oceanengine_rpa_desktop.py"),Path("oceanengine_rpa_desktop_win10.py"),
                 Path("pyproject.toml"),Path("requirements.lock"),Path("AGENTS.md")]
     snapshot={f:f.read_bytes() for f in sources}
     for f,content in snapshot.items():
         if re.search(rb'(?i)(?:password|access_token|secret_key|api_key)\s*=\s*["\x27][^"\x27]{8,}',content):
             raise ValueError(f)
-    subprocess.run([sys.executable,"-m","PyInstaller","--log-level","WARN","configs/OceanEngineMaterialRPA-release.spec"],check=True)
+    subprocess.run([sys.executable, "-B", "-m", "PyInstaller", "--log-level", "WARN",
+                    "--workpath", str(work / "build"), "configs/OceanEngineMaterialRPA-release.spec"],
+                   check=True)
     normalize(app/"_internal/base_library.zip")
     validate(app)
     if any(f.read_bytes()!=snapshot[f] for f in sources):

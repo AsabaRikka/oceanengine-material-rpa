@@ -30,5 +30,14 @@ Thumbs.db
 
 # Local run history and limits
 /local_data/
+/runtime/
+/archive/local/
+/archive/packages/
+/archive/specs/OceanEngineMaterialRPA-v2.2.spec
+/archive/specs/OceanEngineMaterialRPA-v2.3.spec
+/archive/specs/OceanEngineMaterialRPA-v2.3.1.spec
+/archive/specs/OceanEngineMaterialRPA-v2.3.2.spec
+/.playwright-cli/
+/output/
 /.tmp/
 .env
