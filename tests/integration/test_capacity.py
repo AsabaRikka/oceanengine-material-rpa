@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from queue import Queue
 from threading import Event
 from unittest.mock import Mock, patch
@@ -6,6 +8,8 @@ from playwright.sync_api import sync_playwright
 
 from src.browser.session import channels, launch_reason
 from src.core.work_pool import parallel
+from src.core.runner import OceanEngineRPA
+from src.services.run_history import Round
 from src.features.boost.account import BoostAccount
 from src.features.boost.all_videos import AllVideos
 from src.features.boost.task_capacity import (
@@ -16,6 +20,35 @@ from tests.regression.test_control_tasks import HTML
 
 
 class CapacityTests(unittest.TestCase):
+    def test_full_preview_breaks_failure_streak_without_refresh(self):
+        r = OceanEngineRPA(Queue(), Event())
+        r.open_browser = Mock()
+        r.page = Mock()
+        r.close_completed = Mock()
+        job = AllVideos(r, "123")
+        job.projects = Mock(return_value={"11": 1})
+        job._open_picker = Mock(side_effect=CapacityReached("已有10/10个素材起量任务"))
+        job.reload_project_list = Mock()
+        r.process_account = lambda *_: job.run("300", "24", True, False, False)
+        with TemporaryDirectory() as tmp:
+            r.session = Round(Path(tmp), ["123"], {}, {"failures": 2}, "material", "预览")
+            r.session.failures = 1
+            summary = r.run_worker("material", ["123"], ("300","24",False,True,False), False)
+            self.assertEqual(summary["skipped_accounts"], ["123"])
+            job.reload_project_list.assert_not_called()
+            self.assertEqual(r.session.failures, 0)
+            self.assertEqual(r.session.data["states"], {"123": "已跳过"})
+
+    def test_project_quota_fraction(self):
+        for text in ("当前项目下已有10/10个素材起量任务，暂不可新建",
+                     "当前项目下已有 6 ／ 6 个素材起量任务，暂不可新建"):
+            self.assertTrue(at_capacity(text), text)
+        for text in ("当前项目下已有9/10个素材起量任务，暂不可新建",
+                     "当前项目下已有0/0个素材起量任务，暂不可新建",
+                     "当前项目下已有10/10个素材起量任务，暂不可新建，权限不足",
+                     "已选10/10个素材", "当前项目下已有10/10个素材起量任务"):
+            self.assertFalse(at_capacity(text), text)
+
     def test_explicit_signal_only(self):
         for msg in ("素材起量任务数已达上限", "项目已达到调控任务上限", "剩余可创建任务：0"):
             self.assertTrue(at_capacity(msg), msg)
@@ -102,6 +135,9 @@ class OfflineCapacity(unittest.TestCase):
         page.set_content('<button disabled title="本项目起量任务数已达上限">素材起量</button>')
         with self.assertRaisesRegex(CapacityReached,"本项目"):
             check_entry(page,page.locator("button"),"素材起量")
+        page.set_content('<div aria-disabled="true" title="当前项目下已有10/10个素材起量任务，暂不可新建"><span>新建任务</span></div>')
+        with self.assertRaisesRegex(CapacityReached,"10/10"):
+            check_entry(page,page.locator("span"),"新建任务")
         page.set_content('<div aria-disabled="true" title="无权限"><span>新建任务</span></div>')
         with self.assertRaisesRegex(EntryDisabled,"无权限"):
             check_entry(page,page.locator("span"),"新建任务")

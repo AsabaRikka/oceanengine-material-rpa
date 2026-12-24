@@ -141,6 +141,8 @@ class OceanEngineRPA(ProjectOps, RoiEditor, AdStatus, BrowserSession, ManagePage
                     self.record_pending(summary, account_id, exc)
                     self.record_error(account_id, exc, "待核实")
                 except SkipAccount as exc:
+                    if self.session:
+                        self.session.outcome(account_id, "已跳过", self.pause, self.log)
                     self.status(account_id, "已跳过", "跳过账户", note=str(exc))
                     summary["skip"] += 1
                     summary["skipped_accounts"].append(account_id)
