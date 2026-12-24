@@ -1,6 +1,8 @@
+import re
+
 from playwright.sync_api import sync_playwright
 from src.browser.browser_review import wait_for_user_close
-from src.config import USER_DATA_DIR, WIN10_COMPAT
+from src.config import USER_DATA_DIR, WIN10_COMPAT, browser_profile
 from src.services.error_log import redact
 
 
@@ -20,6 +22,9 @@ def channels(system, preferred=None):
 def launch_reason(exc):
     text = str(exc)
     reason = redact(text.partition("\n")[0])[:180]
+    exit_code = re.search(r"process did exit: exitCode=(-?\d+)", text)
+    if exit_code:
+        reason += f"（退出码 {exit_code[1]}）"
     for token, label in (("ProcessSingleton", "浏览器资料目录锁冲突"),
                          ("profile is in use", "浏览器资料正在使用"),
                          ("Access is denied", "访问被拒绝"),
@@ -62,7 +67,6 @@ class BrowserSession:
             except Exception:
                 self.cleanup_browser()
                 raise
-        USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.playwright = sync_playwright().start()
         launch_args = [
             "--disable-blink-features=AutomationControlled",
@@ -100,13 +104,18 @@ class BrowserSession:
             self.check_stop()
             name = CHANNELS[channel]
             try:
+                profile = browser_profile(USER_DATA_DIR, channel)
+                first_use = not profile.exists()
+                profile.mkdir(parents=True, exist_ok=True)
                 self.log(f"正在启动{name}...")
                 self.context = self.playwright.chromium.launch_persistent_context(
-                    str(USER_DATA_DIR),
+                    str(profile),
                     **launch_options,
                     **extra_options,
                 )
                 self.log(f"已启动{name}。")
+                if first_use:
+                    self.log(f"{name}首次使用独立资料目录，如出现登录页请登录一次。")
                 self.login_channel = _last_working[use_system_chrome] = channel
                 break
             except Exception as exc:

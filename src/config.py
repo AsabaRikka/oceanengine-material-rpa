@@ -3,7 +3,7 @@ import os
 import sys
 from pathlib import Path
 
-APP_VERSION = "V3.1.3"
+APP_VERSION = "V3.1.4"
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parents[1]
 def source_browser(root):
@@ -22,6 +22,13 @@ WIN10_COMPAT = os.environ.get("OCEANENGINE_RPA_WIN10_COMPAT") == "1"
 APP_PROFILE_NAME = "OceanEngineMaterialRPA-Win10" if WIN10_COMPAT else "OceanEngineMaterialRPA"
 USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(APP_DIR))) / APP_PROFILE_NAME / "浏览器登录资料"
 MANAGE_URL_PREFIX = "https://ad.oceanengine.com/ad/web/std/manage?aadvid="
+
+
+def browser_profile(legacy, channel):
+    # 保留原 Chrome 登录目录。其他内核分别维护自己的资料，避免降级打开。
+    suffix = {"chrome": "", "chromium": "-Chromium", "msedge": "-Edge"}[channel]
+    return legacy.with_name(legacy.name + suffix)
+
 
 def data_root():
     if not FROZEN:
