@@ -40,7 +40,15 @@ class ManagePage:
             self.check_stop()
             if self.page.is_closed():
                 raise RuntimeError("任务页已关闭")
-            if recovery.poll() or self.close_activation_time_modal():
+            recovering = recovery.poll()
+            if recovering and not recovery.waiting and not recovery.returned:
+                if loading_started_at is None:
+                    loading_started_at = time.time()
+                elif time.time() - loading_started_at >= load_timeout_seconds:
+                    raise TimeoutError("登录中转页未响应")
+                time.sleep(.5)
+                continue
+            if recovering or self.close_activation_time_modal():
                 loading_started_at = None
                 stable_started_at = None
                 time.sleep(0.5)
@@ -53,7 +61,11 @@ class ManagePage:
             manage_loaded = self.is_manage_page_loaded()
             page_loading = self.is_page_still_loading()
             if not on_target:
-                loading_started_at = stable_started_at = None
+                stable_started_at = None
+                if loading_started_at is None:
+                    loading_started_at = time.time()
+                elif time.time() - loading_started_at >= load_timeout_seconds:
+                    raise TimeoutError("未进入目标管理页面")
                 time.sleep(.5)
                 continue
             if not manage_loaded or page_loading:

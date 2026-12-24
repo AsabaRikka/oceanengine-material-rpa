@@ -93,6 +93,8 @@ def parallel(kind, ids, args, concurrency, chrome, factory, *, stop, events, tem
             rpa.cleanup_browser()
     try:
         master.open_browser(chrome)
+        if stop.is_set():
+            raise RuntimeError("用户已停止")
         master.page.goto(f"https://ad.oceanengine.com/ad/web/std/manage?aadvid={ids[0]}",
                          wait_until="domcontentloaded", timeout=60000)
         master.open_and_wait_for_interactive_manage_page(ids[0])
@@ -102,6 +104,7 @@ def parallel(kind, ids, args, concurrency, chrome, factory, *, stop, events, tem
             if stop.is_set():
                 break
             rpa = factory(events, stop, storage_state_path=state, total_accounts=len(ids))
+            rpa.login_channel = getattr(master, "login_channel", None)
             if template:
                 for name in ("spend_range", "all_videos", "auto_close", "close_materials", "session", "pause", "emergency"):
                     setattr(rpa, name, getattr(template, name))
@@ -111,14 +114,15 @@ def parallel(kind, ids, args, concurrency, chrome, factory, *, stop, events, tem
             thread.start()
             threads.append(thread)
     except Exception:
-        events.put(("log", "并发启动失败 " + traceback.format_exc()))
+        cancelled = stop.is_set()
+        events.put(("log", "已取消并发启动" if cancelled else "并发启动失败 " + traceback.format_exc()))
         if threads:
             stop.set()
         else:
             for seq, account in enumerate(ids, 1):
                 master.active_seq = seq
-                master.status(account, "已停止" if stop.is_set() else "失败", "并发登录或启动失败")
-            results.append(dict(fail=len(ids), failed_accounts=list(ids)) if not stop.is_set() else {})
+                master.status(account, "已停止" if cancelled else "失败", "用户停止" if cancelled else "并发登录或启动失败")
+            results.append(dict(stopped=len(ids)) if cancelled else dict(fail=len(ids), failed_accounts=list(ids)))
     finally:
         master.cleanup_browser()
         for thread in threads:

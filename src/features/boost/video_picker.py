@@ -6,6 +6,7 @@ from src.features.boost.boost_flow import LIMIT, confirm_in
 
 
 TOTAL = re.compile(r"共\s*([\d,]+)\s*条记录")
+ACTIVE = '.ovui-page-turner__item--active:visible, [aria-current="page"]:visible'
 ROW_IDS = r"rows=>rows.map(r=>r.cells[1]?.innerText.match(/素材ID\s*[:：]\s*(\d+)/)?.[1])"
 
 
@@ -34,8 +35,8 @@ def batches(pages):
 
 
 def turn(pager, number):
-    active = pager.locator(".ovui-page-turner__item--active:visible")
-    if active.count() and active.inner_text().strip() == str(number):
+    active = pager.locator(ACTIVE)
+    if [s.strip() for s in active.all_inner_texts()] == [str(number)]:
         return
     button = pager.locator("li.ovui-page-turner__item").filter(has_text=re.compile(rf"^{number}$"))
     if button.count() == 1:
@@ -58,8 +59,9 @@ class VideoPicker:
         flow.check_stop()
         previous = []
         if self.total > LIMIT:
-            active = self.pager.locator(".ovui-page-turner__item--active:visible")
-            if active.count() and active.inner_text().strip() != str(number):
+            active = self.pager.locator(ACTIVE)
+            marker = [s.strip() for s in active.all_inner_texts()]
+            if marker and marker != [str(number)]:
                 previous = flow.rows.evaluate_all(ROW_IDS)
             try:
                 turn(self.pager, number)
@@ -75,6 +77,9 @@ class VideoPicker:
         while time.monotonic() < until:
             flow.check_stop()
             flow.page.wait_for_timeout(120)
+            if self.total > LIMIT and [s.strip() for s in active.all_inner_texts()] != [str(number)]:
+                last = None
+                continue
             raw = flow.rows.evaluate_all(r"""rows=>rows.map(r=>{
                 const box=r.cells[0]?.querySelector('input[type=checkbox]');
                 const id=r.cells[1]?.innerText.match(/素材ID\s*[:：]\s*(\d+)/)?.[1];

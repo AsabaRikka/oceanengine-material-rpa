@@ -1,6 +1,32 @@
 from playwright.sync_api import sync_playwright
 from src.browser.browser_review import wait_for_user_close
 from src.config import USER_DATA_DIR, WIN10_COMPAT
+from src.services.error_log import redact
+
+
+CHANNELS = {"chromium": "内置 Chromium", "chrome": "系统 Chrome", "msedge": "系统 Edge"}
+_last_working = {}
+
+
+def channels(system, preferred=None):
+    order = ("chrome", "msedge", "chromium") if system else tuple(CHANNELS)
+    first = preferred or _last_working.get(system)
+    if first in order:
+        order = (first,) + tuple(n for n in order if n != first)
+    for name in order:
+        yield name, {} if name == "chromium" else {"channel": name}
+
+
+def launch_reason(exc):
+    text = str(exc)
+    reason = redact(text.partition("\n")[0])[:180]
+    for token, label in (("ProcessSingleton", "浏览器资料目录锁冲突"),
+                         ("profile is in use", "浏览器资料正在使用"),
+                         ("Access is denied", "访问被拒绝"),
+                         ("Executable doesn't exist", "浏览器程序缺失")):
+        if token.lower() in text.lower():
+            return f"{label}，{reason}"
+    return reason
 
 
 class BrowserSession:
@@ -15,9 +41,16 @@ class BrowserSession:
                 "--no-default-browser-check",
             ]
             launch_options = {"headless": False, "args": launch_args, "timeout": 60_000}
-            extra_options = {"channel": "chrome"} if use_system_chrome else {}
             try:
-                self.browser = self.playwright.chromium.launch(**launch_options, **extra_options)
+                for channel, options in channels(use_system_chrome, getattr(self, "login_channel", None)):
+                    self.check_stop()
+                    try:
+                        self.browser = self.playwright.chromium.launch(**launch_options, **options)
+                        break
+                    except Exception as exc:
+                        self.log(f"{CHANNELS[channel]}并发启动失败：{launch_reason(exc)}")
+                else:
+                    raise RuntimeError("并发浏览器均启动失败，请查看启动日志")
                 self.context = self.browser.new_context(
                     storage_state=self.storage_state_path,
                     viewport={"width": 1366, "height": 820},
@@ -63,21 +96,9 @@ class BrowserSession:
         }
 
         errors = []
-        launch_plan = []
-        if use_system_chrome:
-            launch_plan.extend([
-                ("系统 Chrome", {"channel": "chrome"}),
-                ("系统 Edge", {"channel": "msedge"}),
-                ("内置 Chromium", {}),
-            ])
-        else:
-            launch_plan.extend([
-                ("内置 Chromium", {}),
-                ("系统 Chrome", {"channel": "chrome"}),
-                ("系统 Edge", {"channel": "msedge"}),
-            ])
-
-        for name, extra_options in launch_plan:
+        for channel, extra_options in channels(use_system_chrome):
+            self.check_stop()
+            name = CHANNELS[channel]
             try:
                 self.log(f"正在启动{name}...")
                 self.context = self.playwright.chromium.launch_persistent_context(
@@ -86,9 +107,11 @@ class BrowserSession:
                     **extra_options,
                 )
                 self.log(f"已启动{name}。")
+                self.login_channel = _last_working[use_system_chrome] = channel
                 break
             except Exception as exc:
-                message = str(exc).splitlines()[0]
+                self.check_stop()
+                message = launch_reason(exc)
                 errors.append(f"{name}: {message}")
                 self.log(f"{name}启动失败：{message}")
                 self.context = None

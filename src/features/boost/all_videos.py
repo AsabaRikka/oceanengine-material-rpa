@@ -6,6 +6,8 @@ from src.services.error_log import diagnostic
 from src.services.run_history import Round, attach
 from src.features.boost.boost_result import capture_task, confirm_submission
 from src.features.boost.video_picker import batches, turn, VideoPicker, VideoPageError, TOTAL
+from src.features.boost.task_capacity import CapacityReached, EntryDisabled, check_entry, inspect_tasks
+from src.models.task import SkipAccount
 
 
 PROJECT = re.compile(r"项目ID\s*[:：]\s*(\d+)")
@@ -29,6 +31,7 @@ class AllVideos:
         self.session = runner.session if isinstance(getattr(runner,"session",None),Round) else None
         self.opened = False
         self.batch = ""
+        self.stage = "打开起量表单"
         self.done = self.uncertain = self.videos = 0
         self.clicked = self.clicked_videos = 0
 
@@ -75,9 +78,14 @@ class AllVideos:
     def open_picker(self, project, number):
         try:
             return self._open_picker(project, number)
-        except PageSizeError as exc:
+        except (PageSizeError, EntryDisabled, PlaywrightTimeout, AssertionError) as exc:
             self.r.check_stop()
-            self.progress(f"项目 {project} {exc}，重新打开本批空表单一次")
+            self.r.log(diagnostic(exc, self.account, self.stage, project=project, batch=self.batch,
+                                  details="提交前刷新表单 1/1"))
+            self.progress(f"项目 {project} 表单未就绪，刷新重试一次")
+            if not isinstance(exc, PageSizeError):
+                self.reload_project_list()
+                self.opened = False
             return self._open_picker(project, number)
 
     def _open_picker(self, project, number):
@@ -117,8 +125,7 @@ class AllVideos:
                 expect(extra).to_have_class(re.compile(r"\bcustom-active-extra-row\b"), timeout=3000)
                 step = "定位素材起量按钮"
                 entry.wait_for(timeout=3000)
-                if entry.is_disabled():
-                    return None
+                check_entry(self.page, entry, "素材起量")
                 step = "悬停素材起量按钮"
                 entry.hover(timeout=3000)
                 step = "等待新建任务菜单"
@@ -131,8 +138,7 @@ class AllVideos:
                 if attempt == 4:
                     raise RuntimeError(f"项目 {project} 刷新后仍无法{step}，未提交本批") from exc
         verify_account(self.page.url, self.account)
-        if item.is_disabled() or item.evaluate("e=>!!e.closest('[aria-disabled=true],.ovui-dropdown-item--disabled')"):
-            return None
+        check_entry(self.page, item, "新建任务")
         self.r.check_stop()
         item.click(timeout=5000)
         flow = BoostFlow(self.page, self.r.check_stop, self.r.log)
@@ -163,6 +169,12 @@ class AllVideos:
                     raise RuntimeError("重新打开后起量入口不可用") from exc
 
     def run_project(self, project, number, budget, hours, boost, submit, verify):
+        self.stage = "打开起量表单"
+        used = set()
+        if self.session and submit:
+            used = self.session.recover(self.page, self.account, project)
+            self.progress(f"项目 {project} 正在检查调控任务")
+            self.active_count = inspect_tasks(self, project)
         picker = self.open_picker(project, number)
         if picker is None:
             if self.session and submit and self.session.has_batches(self.account, project):
@@ -172,9 +184,7 @@ class AllVideos:
         self.stage = "扫描视频"
         picker, pages = self.read_or_select(picker, project, number)
         usable = pages
-        used = set()
         if self.session and submit:
-            used = self.session.recover(self.page,self.account,project)
             usable = self.session.remaining(self.account,project,pages,used)
         plan = list(batches(usable))
         if self.session:
@@ -238,12 +248,17 @@ class AllVideos:
         self.recovered = False
         if self.session and submit:
             projects = self.session.freeze(self.account,projects)
-        errors, skipped, pending = [], 0, []
+        errors, skipped, pending, capped = [], 0, [], []
         for project, number in projects.items():
             self.stage, self.batch = "打开项目", ""
+            self.active_count = None
             try:
                 if not self.run_project(project, number, budget, hours, boost, submit, verify):
                     skipped += 1
+            except CapacityReached as exc:
+                msg = exc.describe(project, self.active_count, self.batch)
+                self.progress(msg)
+                capped.append(msg)
             except Exception as exc:
                 self.r.log(diagnostic(exc, self.account, self.stage, project=project, batch=self.batch,
                                       details=f"预算={budget} 时长={hours}h 提交={submit} 核对={verify} "
@@ -263,14 +278,20 @@ class AllVideos:
                     f"完成 {self.done} 批，待核实 {self.uncertain} 批，共 {len(projects)} 个项目")
         if errors:
             note += f"，异常 {len(errors)} 个项目"
+        if capped:
+            note += f"，{len(capped)} 个项目达到上限，剩余未执行"
         if self.uncertain or (errors and submit and self.done):
             raise PendingSubmission((pending or errors)[0] + "。 " + note + "，勿整户重试")
         self.r.check_stop()
         if errors:
             raise RuntimeError(errors[0] + "。 " + note)
         if not self.done and not self.recovered:
+            if capped:
+                raise SkipAccount(capped[0])
             return False
         label = "扫描完成" if self.session and self.session.mode=="扫描" else "项目全素材起量"
+        if capped:
+            label = "已达上限，剩余未执行"
         self.r.status(self.account, "已完成" if submit else "测试完成", label, note=note)
         self.r.log(f"{self.account}：{note}")
         return True

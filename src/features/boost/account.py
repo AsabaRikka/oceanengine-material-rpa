@@ -103,7 +103,7 @@ class BoostAccount:
         return True
 
     def wait_for_submit_result(self, guard=None, *, reconcile=False):
-        deadline = time.time() + (8 if reconcile else 30)
+        deadline = time.time() + (20 if reconcile else 30)
         while time.time() < deadline:
             self.check_stop()
             visible_message = self.get_visible_submit_message()
