@@ -47,6 +47,13 @@ class Round:
         self.data = read(path) if path else dict(ids=ids, settings=settings, kind=kind, mode=mode,
                 states={}, batches=[], scans={}, projects={}, closed=False, rounds=[])
         self.resumed = bool(path)
+        self.legacy_single = False
+        if path and "all_videos" in self.data["settings"] and "strict_rank" in settings:
+            previous = self.data["settings"]
+            if not {"strict_rank", "rank_count"}.intersection(previous):
+                self.legacy_single = not previous["all_videos"]
+                if not settings["strict_rank"] and settings.get("rank_count") == "100":
+                    settings = {k:v for k,v in settings.items() if k not in ("strict_rank","rank_count")}
         if path and (self.data["closed"] or self.data["mode"] != mode or self.data["settings"] != settings):
             raise ValueError("该轮已结束或参数与原任务不一致")
         self.data["rounds"].append(datetime.now().isoformat(timespec="seconds"))

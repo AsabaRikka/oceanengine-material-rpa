@@ -15,6 +15,8 @@ def load(path):
         raise ValueError("批次列表格式错误")
     result = []
     for row in values:
+        if isinstance(row, dict) and not {"strict_rank", "rank_count"}.intersection(row):
+            row.update(strict_rank=False, rank_count="100")
         if not isinstance(row, dict) or set(row) != {f.name for f in fields(Batch)}:
             raise ValueError("批次字段不匹配")
         for field in fields(Batch):

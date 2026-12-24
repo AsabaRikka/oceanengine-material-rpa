@@ -8,6 +8,8 @@ from src.features.boost.boost_result import capture_task, confirm_submission
 from src.features.boost.video_picker import batches, turn, VideoPicker, VideoPageError, TOTAL
 from src.features.boost.task_capacity import CapacityReached, EntryDisabled, check_entry, inspect_tasks
 from src.models.task import SkipAccount
+from src.features.boost.ranked_picker import RankedPicker
+from src.models.batch import scope_label
 
 
 PROJECT = re.compile(r"项目ID\s*[:：]\s*(\d+)")
@@ -22,6 +24,7 @@ def row_ready(page, project):
 class AllVideos:
     def __init__(self, runner, account):
         self.r, self.account = runner, account
+        self.limit = runner.rank_limit if getattr(runner, "all_videos", None) is False else None
         self.page = runner.page
         self.url = f"https://ad.oceanengine.com/ad/web/std/manage?aadvid={account}"
         self.rows = self.page.locator("table.ovui-table:visible").filter(
@@ -145,7 +148,10 @@ class AllVideos:
         flow.form.get_by_role("button", name="添加项目已选素材").wait_for(timeout=20000)
         if PROJECT.findall(flow.form.inner_text()) != [project]:
             raise RuntimeError("表单的项目 ID 不匹配，未提交")
-        return VideoPicker(flow)
+        if self.limit is None:
+            return VideoPicker(flow)
+        flow.spend_range = self.r.spend_range
+        return RankedPicker(flow, self.limit)
 
     def read_or_select(self, picker, project, number, group=None, pages=None):
         # 只重建未提交的选材表单。沿用原批 ID，避免在半选状态下重复点击。
@@ -289,7 +295,7 @@ class AllVideos:
             if capped:
                 raise SkipAccount(capped[0])
             return False
-        label = "扫描完成" if self.session and self.session.mode=="扫描" else "项目全素材起量"
+        label = "扫描完成" if self.session and self.session.mode=="扫描" else scope_label(self.limit)
         if capped:
             label = "已达上限，剩余未执行"
         self.r.status(self.account, "已完成" if submit else "测试完成", label, note=note)

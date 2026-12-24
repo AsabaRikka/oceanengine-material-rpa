@@ -12,7 +12,7 @@ class BatchEditor:
         self.ui = ui
         self.ids, self.submit = ui.ids_text, ui.allow_submit
         self.fields = {k:getattr(ui, k) for k in ("budget", "duration", "spend_range", "all_videos",
-                                                  "enable_boost_strength", "verify_history")}
+                                                  "strict_rank", "rank_count", "enable_boost_strength", "verify_history")}
         self.fields.update(name=StringVar(value="批次 1"), start=StringVar())
         self.index, self.timer, self.dirty, self.loading = 0, None, False, True
         self.blocked = False
@@ -235,6 +235,6 @@ class BatchEditor:
                 schedule += "，每轮都会重新创建任务" if run.submit else "，每轮均为预览"
             if not messagebox.askyesno("确认真实提交" if run.submit else "重试预览",
                     f"{len(groups)} 批，共 {len(run.labels)} 户 · {schedule}\n{details}\n"
-                    "全素材每 100 条视频拆一个任务，每任务独立使用预算。是否继续？",default="no"):
+                    "全部项目分别选材，每 100 条视频拆一个任务，每任务独立使用预算。是否继续？",default="no"):
                 return
         run.begin()

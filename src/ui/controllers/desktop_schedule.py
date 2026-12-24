@@ -205,7 +205,7 @@ class ScheduleView:
     def material_settings(self):
         return tuple(var.get() for var in (self.budget, self.duration, self.allow_submit,
             self.verify_history, self.enable_boost_strength, self.all_videos, self.auto_close,
-            self.spend_range, self.use_system_chrome, self.concurrency))
+            self.strict_rank, self.rank_count, self.spend_range, self.use_system_chrome, self.concurrency))
 
     def launch_round(self):
         if self.batch_run:

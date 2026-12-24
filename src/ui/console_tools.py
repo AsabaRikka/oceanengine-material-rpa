@@ -7,7 +7,7 @@ from src.config import history_dir
 from src.services.diagnostics import Diagnostics
 from src.services.run_history import LIMITS, Round, read, save, entries
 
-OPTIONS = ("budget","duration","all_videos","enable_boost_strength","verify_history","auto_close",
+OPTIONS = ("budget","duration","all_videos","strict_rank","rank_count","enable_boost_strength","verify_history","auto_close",
            "spend_range","use_system_chrome","concurrency","roi_value","ad_target_state","task_filter",
            "adaptive","close_materials","interval_minutes","schedule_mode","schedule_times_text","run_immediately")
 DANGEROUS = ("allow_submit","roi_submit","allow_confirm_delete_project","confirm_tasks",
@@ -33,6 +33,8 @@ class ConsoleTools:
         return values
 
     def apply_settings(self, values):
+        if "all_videos" in values:
+            values = {"strict_rank": False, "rank_count": "100", **values}
         for name in OPTIONS+DANGEROUS:
             if name in values or name in DANGEROUS:
                 getattr(self,name).set(values.get(name,False))

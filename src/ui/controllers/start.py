@@ -3,6 +3,8 @@ from tkinter import END
 from tkinter import messagebox
 from src.features.control.control_tasks import MODES
 from src.features.boost.boost_flow import validate_values
+from src.models.batch import rank_limit, scope_label
+from src.services.run_history import read
 
 
 class StartActions:
@@ -89,21 +91,24 @@ class StartActions:
                 validate_values(self.budget.get().strip(), self.duration.get().strip())
                 plan = self.build_schedule_config()
                 self.limits()
+                limit = rank_limit(self.all_videos.get(), self.strict_rank.get(), self.rank_count.get())
+                legacy = self.resume_path and limit == 0 and "strict_rank" not in read(self.resume_path)["settings"]
                 if self.scan_only:
-                    self.all_videos.set(True)
-                    self.update_video_mode()
                     self.allow_submit.set(False)
                 if manual_retry:
                     plan.run_immediately = True
                     plan.repeat_enabled = False
                     plan.auto_retry_count = 0
-            except ValueError as exc:
+            except (OSError, ValueError, KeyError) as exc:
                 messagebox.showwarning("起量参数错误", str(exc))
                 return
             scope = (f"将处理 {len(account_ids)} 个账户下全部项目的所有可选视频，每 100 条拆一个任务。\n"
                      "每个任务单独使用下方预算，不均分。任务越多，总预算越高。\n"
                      if self.all_videos.get() else
-                     f"将实际提交 {len(account_ids)} 个账户的起量任务，每个账户按{self.spend_range.get()}消耗降序选最多 100 条视频。\n")
+                     f"{len(account_ids)} 个账户，全部项目分别按{self.spend_range.get()}消耗降序选取，"
+                     f"{scope_label(limit)}。每 100 条拆一个任务，每个任务单独使用下方预算。\n")
+            if legacy:
+                scope = f"旧版续跑，仅处理每户首个项目，按{self.spend_range.get()}消耗前 100 自动补位。\n"
             if self.allow_submit.get() and not messagebox.askyesno(
                 "确认提交",
                 ("继续原轮次，先核实未确认批次。\n" if self.resume_path else "") +

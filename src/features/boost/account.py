@@ -32,8 +32,9 @@ class BoostAccount:
         with self.timed_step(account_id, "打开账户链接"):
             self.page.goto(f"{MANAGE_URL_PREFIX}{account_id}", wait_until="domcontentloaded", timeout=30_000)
 
+        legacy = getattr(self.session, "legacy_single", False) is True
         with self.timed_step(account_id, "等待页面加载/登录"):
-            if self.all_videos:
+            if not legacy:
                 self.open_and_wait_for_interactive_manage_page(account_id)
             elif not self.open_and_wait_for_manage_page(account_id):
                 raise SkipAccount("未找到素材起量入口，请核对项目资格或页面变化")
@@ -42,7 +43,7 @@ class BoostAccount:
         verify_account(self.page.url, account_id)
         flow = BoostFlow(self.page, self.check_stop, self.log, self.spend_range)
         with flow.handle_guides():
-            if self.all_videos:
+            if not legacy:
                 result = AllVideos(self, account_id).run(
                     budget, duration, enable_boost_strength, allow_submit, verify_history)
                 if not result:

@@ -106,6 +106,7 @@ def parallel(kind, ids, args, concurrency, chrome, factory, *, stop, events, tem
             rpa = factory(events, stop, storage_state_path=state, total_accounts=len(ids))
             rpa.login_channel = getattr(master, "login_channel", None)
             if template:
+                rpa.rank_limit = getattr(template, "rank_limit", None)
                 for name in ("spend_range", "all_videos", "auto_close", "close_materials", "session", "pause", "emergency"):
                     setattr(rpa, name, getattr(template, name))
             rpa.feedback = work.feedback

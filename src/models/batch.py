@@ -4,6 +4,23 @@ import re
 from src.models.task import RANGES, validate_values
 
 
+def rank_limit(all_videos, strict_rank, rank_count):
+    """None 为全量，0 为可选前 100，正数为固定排名范围。"""
+    if all_videos and strict_rank:
+        raise ValueError("起量方式冲突，请重新选择")
+    if strict_rank:
+        if not re.fullmatch(r"[0-9]{1,9}", rank_count.strip()) or int(rank_count) < 1:
+            raise ValueError("消耗排名请填正整数，最多 9 位")
+        return int(rank_count)
+    return None if all_videos else 0
+
+
+def scope_label(limit):
+    if limit is None:
+        return "项目全素材起量"
+    return f"前 {limit} · 不补位" if limit else "前 100 · 自动补位"
+
+
 @dataclass(frozen=True)
 class Batch:
     name: str
@@ -15,6 +32,15 @@ class Batch:
     all_videos: bool
     enable_boost_strength: bool
     verify_history: bool
+    strict_rank: bool = False
+    rank_count: str = "100"
+
+    @property
+    def scope(self):
+        try:
+            return scope_label(rank_limit(self.all_videos, self.strict_rank, self.rank_count))
+        except ValueError:
+            return "请检查排名"
 
     def accounts(self):
         return list(dict.fromkeys(re.findall("[^\\s,，;；]+", self.raw)))
@@ -36,10 +62,11 @@ class Batch:
     def settings(self, shared):
         return dict(shared, budget=self.budget, duration=self.duration,
                     spend_range=self.spend_range, all_videos=self.all_videos,
+                    strict_rank=self.strict_rank, rank_count=self.rank_count,
                     enable_boost_strength=self.enable_boost_strength, verify_history=self.verify_history)
 
     def describe(self):
-        scope = "全项目视频" if self.all_videos else self.spend_range
+        scope = self.scope if self.all_videos else f"{self.spend_range}消耗{self.scope}"
         return (f"{self.name} · {len(self.accounts())} 户 · {self.budget} 元/任务 · "
                 f"{self.duration} 小时 · {scope} · {self.start or '顺序执行'}")
 
@@ -53,6 +80,7 @@ def validate(groups, now):
             if not group.name or len(group.name)>30:
                 raise ValueError("名称请填 1 至 30 个字")
             validate_values(group.budget, group.duration)
+            rank_limit(group.all_videos, group.strict_rank, group.rank_count)
             if group.spend_range not in RANGES:
                 raise ValueError("消耗范围无效")
             times.append(group.due(now))

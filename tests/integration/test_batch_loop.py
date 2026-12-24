@@ -48,6 +48,26 @@ class BatchLoop(TestCase):
         self.assertEqual(u.ids_text.get("1.0","end-1c"),"201")
         self.assertEqual(u.budget.get(),"6000")
 
+    def test_modes_repeat_per_project(self):
+        u = self.u
+        u.mode_buttons["strict"].invoke()
+        u.rank_count.set("170")
+        u.editor.add()
+        u.ids_text.insert("1.0","301")
+        u.mode_buttons["all"].invoke()
+        u.limit_vars["rounds"].set("2")
+        u.start_material()
+        for cycle in range(2):
+            if cycle:
+                u.trigger_next_round_now()
+            for full,strict,count in [(False,False,2),(False,True,1),(True,False,1)]:
+                settings = u.session.data["settings"]
+                self.assertEqual((settings["all_videos"],settings["strict_rank"]),(full,strict))
+                if strict:
+                    self.assertEqual(settings["rank_count"],"170")
+                self.finish(*(["测试完成"]*count))
+        self.assertEqual(u.dispatch.call_count,6)
+
     def test_whole_queue_and_limit(self):
         u = self.u
         u.limit_vars["rounds"].set("2")

@@ -48,14 +48,30 @@ class BoostPanel:
         options.pack(fill=X,pady=(0,p(8)))
         options.columnconfigure(0,weight=1,uniform="option")
         options.columnconfigure(1,weight=1,uniform="option")
-        for n,(text,var) in enumerate([("项目全素材起量",self.all_videos),
-                ("提高起量力度 / 放量探索",self.enable_boost_strength),("提交后核对后台记录",self.verify_history)]):
+        modes = ttk.Frame(options,style="Card.TFrame")
+        modes.grid(row=0,columnspan=2,sticky="ew",pady=(0,p(5)))
+        modes.columnconfigure(0,weight=1,uniform="mode")
+        modes.columnconfigure(1,weight=1,uniform="mode")
+        self.mode_buttons = {}
+        for row,(key,title) in enumerate((("all","项目全素材起量"),("auto","消耗前 100（自动补位）"),
+                                          ("strict","指定前 N（不补位）"))):
+            button = ttk.Radiobutton(modes,text=title,value=key,variable=self.video_mode,
+                                     style="Card.TRadiobutton",command=self.choose_video_mode)
+            button.grid(row=row,column=0,sticky="w",pady=p(2))
+            self.mode_buttons[key] = button
+        ttk.Label(modes,text="各项目单独选取 · 仅视频",style="CardMuted.TLabel").grid(row=0,column=1,sticky="w")
+        rank = ttk.Frame(modes,style="Card.TFrame")
+        rank.grid(row=2,column=1,sticky="ew",pady=(p(3),0))
+        ttk.Label(rank,text="前",style="CardMuted.TLabel").pack(side=LEFT,padx=(0,p(6)))
+        self.rank_entry = ttk.Entry(rank,textvariable=self.rank_count,width=7)
+        self.rank_entry.pack(side=LEFT)
+        ttk.Label(rank,text="名",style="CardMuted.TLabel").pack(side=LEFT,padx=p(6))
+        for n,(text,var) in enumerate([("提高起量力度 / 放量探索",self.enable_boost_strength),
+                                       ("提交后核对后台记录",self.verify_history)]):
             button=ttk.Checkbutton(options,text=text,variable=var,style="Card.TCheckbutton")
-            button.grid(row=1 if n else 0,column=1 if n==2 else 0,sticky="w",pady=p(4))
-            if n==0:
-                button.config(command=self.update_video_mode)
-        period = ttk.Frame(options,style="Card.TFrame")
-        period.grid(row=0,column=1,sticky="ew")
+            button.grid(row=1,column=n,sticky="w",pady=p(4))
+        period = ttk.Frame(modes,style="Card.TFrame")
+        period.grid(row=1,column=1,sticky="ew")
         ttk.Label(period,text="消耗",style="CardMuted.TLabel").pack(side=LEFT,padx=(0,p(5)))
         self.range_box=ttk.Combobox(period,textvariable=self.spend_range,values=RANGES,state="readonly",width=10)
         self.range_box.pack(fill=X,expand=True)

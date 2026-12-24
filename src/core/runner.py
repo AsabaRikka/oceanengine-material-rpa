@@ -39,6 +39,7 @@ class OceanEngineRPA(ProjectOps, RoiEditor, AdStatus, BrowserSession, ManagePage
         self.budget_guards = []
         self.spend_range = RANGES[0]
         self.all_videos = False
+        self.rank_limit = 0
         self.auto_close = True
         self.close_boost_pages = False
         self.total_accounts = total_accounts

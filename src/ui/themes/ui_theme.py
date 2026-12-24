@@ -16,6 +16,10 @@ def configure_styles(root, scale=None):
     style.configure(".", font=(FONT_FAMILY, 9), background=PALETTE["bg"], foreground=PALETTE["text"])
     style.configure("App.TFrame", background=PALETTE["bg"])
     style.configure("Card.TFrame", background=PALETTE["surface"])
+    style.configure("Card.TRadiobutton", background=PALETTE["surface"], foreground=PALETTE["text"],
+                    font=(FONT_FAMILY, 9), padding=(0, px(2, s)))
+    style.map("Card.TRadiobutton", background=[("active", PALETTE["surface"])],
+              foreground=[("disabled","#94a3b8"),("selected",PALETTE["primary"])])
     style.configure("Subtle.TFrame", background=PALETTE["surface_alt"])
     style.configure("LoopBox.TFrame", background=PALETTE["primary_light"])
     style.configure("TPanedwindow", background=PALETTE["bg"])

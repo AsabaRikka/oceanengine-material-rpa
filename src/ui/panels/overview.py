@@ -84,6 +84,6 @@ class Overview:
         self.preview.delete(*self.preview.get_children())
         for i,g in enumerate(groups):
             self.preview.insert("","end",iid=str(i),values=(g.name,len(g.accounts()),g.budget+" 元",
-                g.duration+" 小时","全项目视频" if g.all_videos else g.spend_range,g.start or "顺序执行"))
+                g.duration+" 小时",g.scope,g.start or "顺序执行"))
         self.preview.selection_set(str(self.editor.index))
         self.preview.see(str(self.editor.index))

@@ -43,6 +43,9 @@ class App(DesktopView, ScheduleView, StartActions, DispatchActions, ProgressView
         self.verify_history = BooleanVar(value=False)
         self.spend_range = StringVar(value=RANGES[0])
         self.all_videos = BooleanVar(value=False)
+        self.strict_rank = BooleanVar(value=False)
+        self.rank_count = StringVar(value="100")
+        self.video_mode = StringVar(value="auto")
         self.auto_close = BooleanVar(value=True)
         self.task_filter = StringVar(value=MODES[0])
         self.confirm_tasks = BooleanVar(value=False)
@@ -58,8 +61,18 @@ class App(DesktopView, ScheduleView, StartActions, DispatchActions, ProgressView
         self.root.after(100, self.drain_queue)
 
     def update_video_mode(self):
+        self.video_mode.set("all" if self.all_videos.get() else "strict" if self.strict_rank.get() else "auto")
+        self.rank_entry.config(state="normal" if self.video_mode.get()=="strict" else "disabled")
         self.range_box.config(state="disabled" if self.all_videos.get() else "readonly")
         self.sync_schedule_controls()
+
+    def choose_video_mode(self):
+        mode = self.video_mode.get()
+        self.allow_submit.set(False)
+        self.all_videos.set(mode == "all")
+        self.strict_rank.set(mode == "strict")
+        self.update_video_mode()
+        self.editor.caption()
 
     def refresh_login(self):
         if self.is_running or self.is_loop_waiting:

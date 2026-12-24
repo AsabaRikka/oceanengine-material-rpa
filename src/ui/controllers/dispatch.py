@@ -2,6 +2,7 @@ import threading
 from src.features.control.control_tasks import run_controls
 from src.core.work_pool import parallel
 from src.models.task import BoostOptions
+from src.models.batch import rank_limit, scope_label
 from src.core.runner import OceanEngineRPA
 
 
@@ -20,8 +21,12 @@ class DispatchActions:
         if task_type == "material":
             rpa.spend_range = setting('spend_range')
             rpa.all_videos = setting('all_videos')
+            rpa.rank_limit = rank_limit(rpa.all_videos, setting("strict_rank"), setting("rank_count"))
             rpa.auto_close = setting('auto_close')
-            self.append_log(f"起量设置：{'全项目视频，每批独立预算' if rpa.all_videos else rpa.spend_range}，自动关页={rpa.auto_close}，"
+            scope = scope_label(rpa.rank_limit)
+            if not rpa.all_videos:
+                scope = f"{rpa.spend_range}消耗{scope}"
+            self.append_log(f"起量设置：{scope}，每任务独立预算，自动关页={rpa.auto_close}，"
                             f"提交={submit}，核验={setting('verify_history')}")
         self.current_rpas = []
         self.parallel_summaries = []

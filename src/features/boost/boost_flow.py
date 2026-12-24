@@ -102,9 +102,7 @@ class BoostFlow:
         expect(total).to_be_visible(timeout=15000)
         count = int(re.search(r"[\d,]+", total.inner_text())[0].replace(",", ""))
         if not count:
-            if not ranked:
-                return 0
-            raise RuntimeError("没有视频素材")
+            return 0
         self.prepare_page_size(count)
         if not ranked:
             return count
@@ -172,8 +170,11 @@ class BoostFlow:
             raw = self.rows.evaluate_all(
                 "(rows, cols) => rows.map(r => cols.map(c => r.cells[c]?.innerText || ''))", columns)
             if len(raw) == target and raw == last:
-                values = parse_rows(raw, previous)
+                # 页码可能先于内容切换。先排除上页残留，再检查跨页消耗顺序。
+                values = parse_rows(raw)
                 if not seen.intersection(values):
+                    if previous is not None and next(iter(values.values())) > previous:
+                        raise RuntimeError("跨页消耗未按降序排列，请检查排序或实时数据变化")
                     expect(self.cost.locator(".ovui-th__sorter-down--active")).to_be_visible()
                     return values
             last = raw

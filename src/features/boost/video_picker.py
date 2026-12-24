@@ -49,10 +49,12 @@ def turn(pager, number):
 
 
 class VideoPicker:
+    ranked = False
+
     def __init__(self, flow):
         self.flow = flow
         self.pager = flow.picker.locator(".ovui-pagination:visible")
-        self.total = flow.prepare(ranked=False)
+        self.total = flow.prepare(ranked=self.ranked)
 
     def read(self, number, seen=()):
         flow = self.flow
@@ -128,7 +130,7 @@ class VideoPicker:
         count = len(set().union(*group.values()))
         if count != sum(map(len, group.values())) or not 0 < count <= LIMIT:
             raise RuntimeError("本批视频 ID 重复或数量异常")
-        if self.total != sum(map(len, pages)):
+        if not self.ranked and self.total != sum(map(len, pages)):
             group, pages = self.locate(group, pages)
         flow = self.flow
         selected = set()
@@ -139,7 +141,8 @@ class VideoPicker:
             n = next(iter(pending))
             wanted = pending[n]
             items = self.read(n)
-            if items.keys() != pages[n-1].keys() or not all(items.get(k) for k in wanted):
+            changed = list(items) != list(pages[n-1]) if self.ranked else items.keys() != pages[n-1].keys()
+            if changed or not all(items.get(k) for k in wanted):
                 if relocated:
                     raise RuntimeError("视频分页再次变化，未提交本批")
                 pending, pages = self.locate(pending, pages)
@@ -152,7 +155,7 @@ class VideoPicker:
             # 表头按页面顺序补到上限。只有截断后恰好是原定 ID 才能使用。
             prefix = [key for key, enabled in items.items() if enabled][:LIMIT - len(selected)]
             bulk = set(prefix) == wanted
-            invert = not bulk and not selected and len(ready - wanted) < len(wanted)
+            invert = not self.ranked and not bulk and not selected and len(ready - wanted) < len(wanted)
             if bulk or invert:
                 flow.table.locator("thead th").first.filter(
                     has=flow.page.locator('input[type="checkbox"]')).click()
