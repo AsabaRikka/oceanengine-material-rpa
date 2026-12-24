@@ -9,6 +9,7 @@ from src.features.boost.video_picker import batches, turn, VideoPicker, VideoPag
 from src.features.boost.task_capacity import CapacityReached, EntryDisabled, check_entry, inspect_tasks
 from src.models.task import SkipAccount
 from src.features.boost.ranked_picker import RankedPicker
+from src.features.boost.entry_wait import EntryWaitError, wait_for_entry
 from src.models.batch import scope_label
 
 
@@ -127,7 +128,7 @@ class AllVideos:
                 step = "显示项目操作栏"
                 expect(extra).to_have_class(re.compile(r"\bcustom-active-extra-row\b"), timeout=3000)
                 step = "定位素材起量按钮"
-                entry.wait_for(timeout=3000)
+                wait_for_entry(extra, entry, self.r.check_stop, 6500 if attempt == 1 else 1800)
                 check_entry(self.page, entry, "素材起量")
                 step = "悬停素材起量按钮"
                 entry.hover(timeout=3000)
@@ -135,7 +136,7 @@ class AllVideos:
                 item.wait_for(timeout=3500)
                 break
             except (PlaywrightTimeout, AssertionError) as exc:
-                reason = next((line.strip() for line in str(exc).splitlines()
+                reason = str(exc) if isinstance(exc, EntryWaitError) else next((line.strip() for line in str(exc).splitlines()
                                if "intercepts pointer events" in line), "等待超时")
                 self.progress(f"项目 {project} 第 {attempt}/4 次{step}失败，{reason[:160]}")
                 if attempt == 4:

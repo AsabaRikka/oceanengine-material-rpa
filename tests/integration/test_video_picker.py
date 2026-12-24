@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from playwright.sync_api import sync_playwright
 
 from src.features.boost.all_videos import AllVideos
+from src.features.boost.entry_wait import EntryWaitError, wait_for_entry
 from src.features.boost.video_picker import VideoPicker, batches
 from src.features.boost.boost_flow import BoostFlow, PageSizeError, PendingSubmission
 from src.ui.app import App
@@ -63,21 +64,42 @@ class BrowserTests(unittest.TestCase):
             flow.selected({"12"})
 
     def test_menu_requires_second_hover(self):
+        self.check_menu("", "", "if(++enters===2) menu.hidden=false", 2)
+
+    def test_slow_entry_keeps_hover(self):
+        self.check_menu('onmouseenter="if(++enters===1)setTimeout(()=>boost.hidden=false,3500)"',
+                        'hidden id="boost"', 'menu.hidden=false', 1)
+
+    def test_entry_diagnostics_and_stop(self):
+        p = self.browser.new_page()
+        self.addCleanup(p.close)
+        p.set_content('<div class="custom-active-extra-row"><button hidden>素材起量</button></div>')
+        extra = p.locator("div")
+        entry = extra.get_by_role("button", name="素材起量", exact=True)
+        with self.assertRaisesRegex(RuntimeError, "停止"):
+            wait_for_entry(extra, entry, Mock(side_effect=[None, RuntimeError("停止")]), 6500)
+        for script, reason in [("e=>e", "隐藏"), ("e=>e.replaceChildren()", "未找到"),
+                               ("e=>e.className=''", "收起")]:
+            extra.evaluate(script)
+            with self.assertRaisesRegex(EntryWaitError, reason):
+                wait_for_entry(extra, entry, Mock(), 50)
+
+    def check_menu(self, row_event, attrs, button_event, expected):
         p = self.browser.new_page()
         self.addCleanup(p.close)
         p.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
         <meta charset="utf-8"><table class="ovui-table"><tbody>
-        <tr class="ovui-tr"><td></td><td></td><td class="oc-promotion-product-adinfo-name">ID：11</td></tr>
+        <tr class="ovui-tr"><td></td><td></td><td class="oc-promotion-product-adinfo-name" %s>ID：11</td></tr>
         <tr class="custom-active-extra-row"><td colspan="3">
-        <button onmouseenter="if(++enters===2) menu.hidden=false">素材起量</button></td></tr>
+        <button %s onmouseenter="%s">素材起量</button></td></tr>
         </tbody></table><button hidden id="menu" onclick="clicks++">新建任务</button>
         <ul class="ovui-pagination"><li class="ovui-page-turner__item--active">1</li></ul>
-        <script>var enters=0, clicks=0</script>"""))
+        <script>var enters=0, clicks=0</script>""" % (row_event, attrs, button_event)))
         p.goto("https://ad.oceanengine.com/ad/web/std/manage?aadvid=123")
         with patch("src.features.boost.all_videos.BoostFlow") as flow, patch("src.features.boost.all_videos.VideoPicker") as picker:
             flow.return_value.form.inner_text.return_value = "项目ID：11"
             self.assertIs(AllVideos(Mock(page=p), "123").open_picker("11", 1), picker.return_value)
-        self.assertEqual(p.evaluate("[enters, clicks]"), [2, 1])
+        self.assertEqual(p.evaluate("[enters, clicks]"), [expected, 1])
 
     def test_menu_recovers_after_reload_without_replaying_first_batch(self):
         p = self.browser.new_page()
